@@ -1,0 +1,454 @@
+export type PlatformKind = "codex" | "antigravity_desktop";
+
+export interface QuotaGroupSummary {
+  groupName: string;
+  remainingPercent: number;
+  resetAt: string | null;
+  collectedAt: string;
+}
+
+export interface CodexQuotaSummary {
+  hourlyRemainingPercent: number | null;
+  hourlyResetAt: string | null;
+  weeklyRemainingPercent: number | null;
+  weeklyResetAt: string | null;
+  collectedAt: string | null;
+}
+
+export interface AccountSummary {
+  id: string;
+  platform: PlatformKind;
+  canonicalIdentity: string;
+  displayName: string;
+  email: string;
+  note: string | null;
+  hasPassword: boolean;
+  has2fa: boolean;
+  hasSensitiveNote: boolean;
+  hasOauthCredential: boolean;
+  isActive: boolean;
+  planType: string | null;
+  tokenGeneration: number;
+  requiresReauth: boolean;
+  reauthReason: string | null;
+  enabled: boolean;
+  lastCheckedAt: string | null;
+  createdAt: string;
+  quota: CodexQuotaSummary | null;
+  quotaGroups: QuotaGroupSummary[];
+}
+
+export interface CreateAccountRequest {
+  platform: PlatformKind;
+  email: string;
+  displayName?: string;
+  planType?: string;
+  note?: string;
+}
+
+export interface AccountSecretNote {
+  accountPassword: string | null;
+  twoFactorSecret: string | null;
+  mailUrl: string | null;
+  phoneNumber: string | null;
+  auxEmail: string | null;
+  updatedAt: string | null;
+}
+
+export interface AccountNotesPayload {
+  accountId: string;
+  note: string | null;
+  secretNote: AccountSecretNote;
+}
+
+export interface SaveAccountNotesRequest {
+  accountId: string;
+  note: string | null;
+  secretNote: AccountSecretNote;
+}
+
+export interface TotpCodeResult {
+  code: string;
+  remainingSeconds: number;
+  period: number;
+}
+
+export interface ProviderSummary {
+  id: string;
+  name: string;
+  protocol: string;
+  wireApi: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  isActive: boolean;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface ProviderModelInput {
+  modelId: string;
+  contextWindow?: number | null;
+}
+
+export interface CreateProviderRequest {
+  name: string;
+  protocol: string;
+  wireApi: string;
+  baseUrl: string;
+  apiKey?: string;
+  models?: string[];
+  modelConfigs?: ProviderModelInput[];
+}
+
+export interface UpdateProviderRequest {
+  id: string;
+  name: string;
+  wireApi: string;
+  baseUrl: string;
+  apiKey?: string;
+  models?: string[];
+  modelConfigs?: ProviderModelInput[];
+}
+
+export interface SaveProviderResult {
+  provider: ProviderSummary;
+  providers: ProviderSummary[];
+  models: ModelCatalogEntry[];
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  sourceType: string;
+  sourceId: string;
+  sourceName: string;
+  modelId: string;
+  displayName: string;
+  contextWindow: number | null;
+  available: boolean;
+  visible: boolean;
+  sortOrder: number;
+  favorite: boolean;
+  groupName: string | null;
+  isDefault: boolean;
+}
+
+export interface CreateModelRequest {
+  sourceType: string;
+  sourceId: string;
+  modelId: string;
+  displayName: string;
+  contextWindow?: number;
+}
+
+export interface UpdateModelPreferenceRequest {
+  modelUid: string;
+  visible?: boolean;
+  sortOrder?: number;
+  favorite?: boolean;
+  groupName?: string;
+  isDefault?: boolean;
+}
+
+export interface ConfigBackupRecord {
+  id: string;
+  platform: string;
+  instanceId: string;
+  targetPath: string;
+  backupPath: string;
+  beforeSha256: string;
+  reason: string;
+  restoredAt: string | null;
+  createdAt: string;
+}
+
+export interface OperationLogEntry {
+  id: string;
+  category: string;
+  targetSummary: string;
+  triggerReason: string;
+  result: string;
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+export interface AppSettings {
+  closeToTray: boolean;
+  hideAccountsMasked: boolean;
+  clipboardClearSeconds: number;
+  useOsKeyringForMasterKey: boolean;
+  codexWarmupEnabled: boolean;
+  codexWarmupOnReset: boolean;
+  codexWarmupDailyTime: string;
+  codexWarmupChainThreshold: number;
+  codexWarmupSkipPaidCredits: boolean;
+  autoSwitchPolicy: "notify_only" | "reload_appserver" | "next_session" | string;
+  windowsAutoReopenCodex: boolean;
+}
+
+export interface VaultStatus {
+  unlocked: boolean;
+  keyBackend: string;
+  vaultDir: string;
+}
+
+export interface EnvironmentProbe {
+  os: string;
+  arch: string;
+  codexHomeDir: string;
+  codexHomeExists: boolean;
+  codexConfigExists: boolean;
+  codexAuthFileExists: boolean;
+  codexAppInstalled: boolean;
+  codexCliVersion: string | null;
+  antigravityAppInstalled: boolean;
+  antigravityDataDir: string;
+  antigravityDataExists: boolean;
+}
+
+export interface CodexReloadResult {
+  status: string;
+  needsManualRestart: boolean;
+  message: string;
+}
+
+export interface SwitchAccountResult {
+  accounts: AccountSummary[];
+  reload: CodexReloadResult;
+  backups: ConfigBackupRecord[];
+}
+
+export interface ConnectivityTestResult {
+  ok: boolean;
+  sourceLabel: string;
+  endpoint: string;
+  httpStatus: number | null;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ApplyProviderResult {
+  accounts: AccountSummary[];
+  providers: ProviderSummary[];
+  codexActiveProvider: string | null;
+  reload: CodexReloadResult;
+  backups: ConfigBackupRecord[];
+}
+
+export interface SyncProviderModelsResult {
+  addedCount: number;
+  totalFetched: number;
+  models: ModelCatalogEntry[];
+}
+
+export interface InstanceProfileSummary {
+  id: string;
+  platform: string;
+  name: string;
+  bindMode: "official_account" | "provider" | string;
+  bindTargetId: string | null;
+  bindTargetLabel: string;
+  configDir: string;
+  userDataDir: string | null;
+  sharedAssets: string[];
+  cliCommand: string;
+  running: boolean;
+  pid: number | null;
+  createdAt: string;
+}
+
+export interface CreateInstanceRequest {
+  name: string;
+  bindMode: "official_account" | "provider";
+  bindTargetId: string;
+  sharedAssets: string[];
+}
+
+export interface WarmupDecision {
+  shouldWarmup: boolean;
+  reason: string;
+  dailyKey: string | null;
+  windows: string[];
+}
+
+export interface AccountWarmupStatus {
+  accountId: string;
+  email: string;
+  decision: WarmupDecision;
+  lastWarmedAt: string | null;
+}
+
+export interface WarmupRunOutcome {
+  accountId: string;
+  email: string;
+  triggered: boolean;
+  reason: string;
+  error: string | null;
+  executedAt: string;
+}
+
+export interface ImportPreviewItem {
+  kind: string;
+  platform: string;
+  name: string;
+  action: "add" | "update" | "skip" | "unreadable" | string;
+  detail: string;
+  hasSensitive: boolean;
+}
+
+export interface ImportPreview {
+  source: string;
+  sourceDir: string;
+  items: ImportPreviewItem[];
+  addCount: number;
+  updateCount: number;
+  skipCount: number;
+  unreadableCount: number;
+}
+
+export interface ImportCommitResult {
+  importedAccounts: number;
+  importedProviders: number;
+  importedModels: number;
+  skipped: number;
+  unreadable: number;
+}
+
+export interface LanSyncStatus {
+  running: boolean;
+  deviceId: string;
+  deviceName: string;
+  localAddress: string;
+  port: number;
+  activePairingCode: string | null;
+  pairingExpiresAt: string | null;
+}
+
+export interface PairedPeerSummary {
+  deviceId: string;
+  deviceName: string;
+  os: string;
+  lastAddr: string | null;
+  syncProviders: boolean;
+  syncSecretNotes: boolean;
+  syncCodexOauth: boolean;
+  role: "leader" | "follower" | string;
+  lastSeenAt: string | null;
+}
+
+export interface LanSyncApplyReport {
+  peerName: string;
+  importedProviders: number;
+  importedAccounts: number;
+  updatedNotes: number;
+  updatedCodexOauth: number;
+  peerActiveCodex: string | null;
+}
+
+export interface UpdateLanPeerPolicyRequest {
+  deviceId: string;
+  syncProviders?: boolean;
+  syncSecretNotes?: boolean;
+  syncCodexOauth?: boolean;
+  role?: string;
+  lastAddr?: string;
+}
+
+export interface PelicanRunRequest {
+  targetType: "official_account" | "provider";
+  targetId: string;
+  model: string;
+  effort: "low" | "medium" | "high" | string;
+  prompt: string;
+}
+
+export interface PelicanRunRecord {
+  id: string;
+  targetType: "official_account" | "provider" | string;
+  targetId: string;
+  targetLabel: string;
+  requestedModel: string;
+  responseModel: string | null;
+  effort: string;
+  prompt: string;
+  status: "running" | "ok" | "error" | string;
+  html: string | null;
+  rawReply: string;
+  errorMessage: string | null;
+  ttftMs: number | null;
+  durationMs: number;
+  outputTokens: number | null;
+  tokensPerSecond: number | null;
+  createdAt: string;
+}
+
+export type UsagePlatform = "codex" | "antigravity";
+
+export interface UsageTotals {
+  requests: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface UsagePlatformBreakdown {
+  platform: UsagePlatform;
+  label: string;
+  requests: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface UsageModelBreakdown {
+  platform: UsagePlatform;
+  sourceLabel: string;
+  model: string;
+  requests: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface UsageDailyPoint {
+  day: string;
+  requests: number;
+  totalTokens: number;
+  codexTokens: number;
+  antigravityTokens: number;
+  costUsd: number;
+}
+
+export interface UsageSummaryPayload {
+  range: "today" | "7d" | "30d" | "all" | string;
+  platformFilter: "all" | "codex" | "antigravity" | string;
+  totals: UsageTotals;
+  platforms: UsagePlatformBreakdown[];
+  models: UsageModelBreakdown[];
+  daily: UsageDailyPoint[];
+  scannedFiles: number;
+  updatedAt: string;
+}
+
+export interface BootstrapPayload {
+  probe: EnvironmentProbe;
+  vault: VaultStatus;
+  settings: AppSettings;
+  codexActiveMode: string;
+  codexActiveProvider: string | null;
+  accounts: AccountSummary[];
+  providers: ProviderSummary[];
+  models: ModelCatalogEntry[];
+  instances: InstanceProfileSummary[];
+  pairedPeers: PairedPeerSummary[];
+  lanSync: LanSyncStatus;
+  backups: ConfigBackupRecord[];
+  logs: OperationLogEntry[];
+}
