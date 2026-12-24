@@ -15,23 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-            arch_label: aarch64
-          - platform: macos-latest
-            target: x86_64-apple-darwin
-            arch_label: x64
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-            arch_label: x64
-
-    runs-on: ${{ matrix.platform }}
-
+  build-macos:
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,10 +32,10 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Setup Rust toolchain
+      - name: Setup Rust toolchain (Apple Silicon + Intel)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
@@ -61,11 +46,9 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run Rust unit tests
-        if: matrix.target != 'x86_64-apple-darwin'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Configure optional Apple signing environment
-        if: runner.os == 'macOS'
         shell: bash
         env:
           _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -88,51 +71,93 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Build Tauri bundles
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          args: --target ${{ matrix.target }}
+      - name: Build macOS Apple Silicon (aarch64)
+        run: pnpm tauri build --target aarch64-apple-darwin
+
+      - name: Build macOS Intel (x64)
+        run: pnpm tauri build --target x86_64-apple-darwin
 
       - name: Package macOS self-update .app.tar.gz and collect artifacts
-        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-assets
           VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
 
-          # Copy DMG installers
-          find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; || true
+          for PAIR in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x64"; do
+            TARGET="${PAIR%%:*}"
+            ARCH_LABEL="${PAIR##*:}"
+            BUNDLE_DIR="src-tauri/target/${TARGET}/release/bundle"
 
-          # Package .app bundle into .app.tar.gz for in-app Magpie-style atomic self-update & install.sh
-          APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' | head -n 1)
-          if [ -n "$APP_PATH" ]; then
-            TAR_NAME="Switchyard_${VER}_${{ matrix.arch_label }}.app.tar.gz"
-            tar -czf "release-assets/$TAR_NAME" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
-          fi
-          ls -la release-assets/
+            find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; || true
+
+            APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' | head -n 1)
+            if [ -n "$APP_PATH" ]; then
+              TAR_NAME="Switchyard_${VER}_${ARCH_LABEL}.app.tar.gz"
+              tar -czf "release-assets/$TAR_NAME" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+            fi
+          done
+          ls -lh release-assets/
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos
+          path: release-assets/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows x64 bundles
+        run: pnpm tauri build --target x86_64-pc-windows-msvc
 
       - name: Collect Windows artifacts
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          $bundleDir = "src-tauri/target/${{ matrix.target }}/release/bundle"
+          $bundleDir = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
           Get-ChildItem -Path "$bundleDir/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
           Get-ChildItem -Path "$bundleDir/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
           Get-ChildItem release-assets/
 
-      - name: Upload build artifacts
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: assets-${{ matrix.target }}
+          name: assets-windows
           path: release-assets/*
 
   publish:
-    needs: build
+    needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
