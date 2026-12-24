@@ -1,0 +1,151 @@
+name: Release Switchyard
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            arch_label: aarch64
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            arch_label: x64
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch_label: x64
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust unit tests
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional Apple Developer signing & notarization (leave unset for ad-hoc open-source builds)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          args: --target ${{ matrix.target }}
+
+      - name: Package macOS self-update .app.tar.gz and collect artifacts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+
+          # Copy DMG installers
+          find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; || true
+
+          # Package .app bundle into .app.tar.gz for in-app Magpie-style atomic self-update & install.sh
+          APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' | head -n 1)
+          if [ -n "$APP_PATH" ]; then
+            TAR_NAME="Switchyard_${VER}_${{ matrix.arch_label }}.app.tar.gz"
+            tar -czf "release-assets/$TAR_NAME" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+          fi
+          ls -la release-assets/
+
+      - name: Collect Windows artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $bundleDir = "src-tauri/target/${{ matrix.target }}/release/bundle"
+          Get-ChildItem -Path "$bundleDir/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
+          Get-ChildItem -Path "$bundleDir/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
+          Get-ChildItem release-assets/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.target }}
+          path: release-assets/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Switchyard ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist-assets/*
+          body: |
+            ### 快速安装（macOS 推荐，免 Gatekeeper 拦截）
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/Lshisi/Switchyard/main/scripts/install.sh | sh
+            ```
+
+            ### 手动下载 `.dmg` 说明
+            如果从浏览器直接下载 `.dmg` 首次打开提示「已损坏 / 无法验证开发者」，请先将应用拖入「应用程序」文件夹，再在终端执行一次：
+            ```bash
+            xattr -cr /Applications/Switchyard.app
+            ```
+            安装完成后，后续版本可直接在 Switchyard「设置 → 通用 → 版本与更新」中一键自动校验并更新。
