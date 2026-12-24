@@ -19,7 +19,7 @@ const UNIFIED_MARKER: &str = "antigravity-unified-session";
 const FALLBACK_LEGACY_FILE: &str = "jetski-standalone-oauth-token";
 const FALLBACK_UNIFIED_FILE: &str = "jetski-standalone-oauth-token-unified";
 const GO_KEYRING_B64_PREFIX: &str = "go-keyring-base64:";
-const BUSY_WINDOW: Duration = Duration::from_secs(45);
+const BUSY_WINDOW: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Deserialize)]
 struct StoredTokenSection {
@@ -321,6 +321,15 @@ pub fn safe_switch_native_credential(
         ));
     }
 
+    // Keep existing standalone fallback file in sync when switching via OS keyring so
+    // startup file-only active account detection stays accurate without touching Keychain.
+    if !target_route.file_only {
+        let fallback = target_route.fallback_file(gemini_dir);
+        if fallback.is_file() {
+            let _ = write_private_atomic(&fallback, target.raw_payload_json.as_bytes());
+        }
+    }
+
     Ok(backup_record)
 }
 
@@ -363,6 +372,104 @@ fn restore_raw_native_route(
     write_os_keyring_secret(route.keyring_user(), raw_secret)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_security_item_exists(service: &str, user: &str) -> bool {
+    // Querying metadata without `-w` never triggers a macOS Keychain password prompt.
+    std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-a", user])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn read_os_keyring_secret(user: &str) -> AppResult<Option<String>> {
+    // Use Apple's signed `/usr/bin/security` binary (identical to `zalando/go-keyring`
+    // used by Antigravity & Magpie) so accessing Antigravity's Keychain entries never
+    // triggers unsigned-app Keychain authorization popups.
+    if !macos_security_item_exists(KEYRING_SERVICE, user) {
+        return Ok(None);
+    }
+    let output = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", KEYRING_SERVICE, "-a", user, "-w"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| AppError::Vault("无法调用系统安全工具读取 Antigravity 凭据".to_owned()))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let secret = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!secret.is_empty()).then_some(secret))
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_security_interactive(commands: &str) -> AppResult<std::process::Output> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| AppError::Vault("无法启动系统安全工具写入 Antigravity 凭据".to_owned()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(commands.as_bytes())
+            .map_err(|_| AppError::Vault("向系统安全工具传递凭据失败".to_owned()))?;
+    }
+
+    child
+        .wait_with_output()
+        .map_err(|_| AppError::Vault("等待系统安全工具写入完成失败".to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn write_os_keyring_secret(user: &str, secret: &str) -> AppResult<()> {
+    if secret.contains('\n') || secret.contains('\r') || secret.contains('"') {
+        return Err(AppError::Vault("Antigravity 凭据编码格式异常".to_owned()));
+    }
+
+    // Pass command through stdin (`security -i`) exactly like `zalando/go-keyring` so
+    // the secret never appears in process command-line arguments (`ps aux`) and the
+    // Keychain ACL remains compatible with Antigravity / `/usr/bin/security`.
+    let update_cmd = format!(
+        "add-generic-password -U -s \"{KEYRING_SERVICE}\" -a \"{user}\" -w \"{secret}\"\n"
+    );
+    let output = run_macos_security_interactive(&update_cmd)?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    // Fallback when an older Keychain entry has a conflicting ACL or duplicate error:
+    // replace cleanly so `/usr/bin/security` owns the ACL going forward.
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", KEYRING_SERVICE, "-a", user])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let recreate_cmd = format!(
+        "add-generic-password -s \"{KEYRING_SERVICE}\" -a \"{user}\" -w \"{secret}\"\n"
+    );
+    let retry_out = run_macos_security_interactive(&recreate_cmd)?;
+    if !retry_out.status.success() {
+        let stderr = String::from_utf8_lossy(&retry_out.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            "写入 Antigravity 系统凭据失败".to_owned()
+        } else {
+            format!("写入 Antigravity 系统凭据失败: {stderr}")
+        };
+        return Err(AppError::Vault(detail));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_os_keyring_secret(user: &str) -> AppResult<Option<String>> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, user)
         .map_err(|_| AppError::Vault("无法访问系统凭据库中的 Antigravity 条目".to_owned()))?;
@@ -373,6 +480,7 @@ fn read_os_keyring_secret(user: &str) -> AppResult<Option<String>> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn write_os_keyring_secret(user: &str, secret: &str) -> AppResult<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, user)
         .map_err(|_| AppError::Vault("无法打开系统凭据库写入 Antigravity 条目".to_owned()))?;

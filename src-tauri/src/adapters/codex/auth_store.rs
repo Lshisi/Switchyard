@@ -287,9 +287,9 @@ fn codex_keychain_account_key(codex_home: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_codex_keychain_auth(codex_home: &Path) -> Option<String> {
+fn codex_credentials_store_mode(codex_home: &Path) -> String {
     let config_path = codex_home.join("config.toml");
-    let store_mode = fs::read_to_string(&config_path)
+    fs::read_to_string(&config_path)
         .ok()
         .and_then(|raw| raw.parse::<toml_edit::DocumentMut>().ok())
         .and_then(|doc| {
@@ -297,25 +297,84 @@ fn read_macos_codex_keychain_auth(codex_home: &Path) -> Option<String> {
                 .and_then(toml_edit::Item::as_str)
                 .map(ToOwned::to_owned)
         })
-        .unwrap_or_else(|| "file".to_owned());
+        .unwrap_or_else(|| "file".to_owned())
+}
 
+#[cfg(target_os = "macos")]
+fn macos_codex_keychain_exists(account_key: &str) -> bool {
+    std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            CODEX_KEYCHAIN_SERVICE,
+            "-a",
+            account_key,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_codex_keychain_auth(codex_home: &Path) -> Option<String> {
+    let store_mode = codex_credentials_store_mode(codex_home);
     if store_mode != "keyring" && store_mode != "auto" {
         return None;
     }
 
     let account_key = codex_keychain_account_key(codex_home);
-    let entry = keyring::Entry::new(CODEX_KEYCHAIN_SERVICE, &account_key).ok()?;
-    entry.get_password().ok()
+    if !macos_codex_keychain_exists(&account_key) {
+        return None;
+    }
+    let output = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            CODEX_KEYCHAIN_SERVICE,
+            "-a",
+            &account_key,
+            "-w",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(target_os = "macos")]
 fn sync_macos_codex_keychain_if_present(codex_home: &Path, json_line: &str) -> Result<(), ()> {
-    let account_key = codex_keychain_account_key(codex_home);
-    let entry = keyring::Entry::new(CODEX_KEYCHAIN_SERVICE, &account_key).map_err(|_| ())?;
-    // Only overwrite when an existing keyring item is already managed by Codex.
-    if entry.get_password().is_ok() {
-        entry.set_password(json_line).map_err(|_| ())?;
+    // Only touch macOS Keychain when the user explicitly configured Codex keyring storage.
+    let store_mode = codex_credentials_store_mode(codex_home);
+    if store_mode != "keyring" && store_mode != "auto" {
+        return Ok(());
     }
+    let account_key = codex_keychain_account_key(codex_home);
+    if !macos_codex_keychain_exists(&account_key) {
+        return Ok(());
+    }
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let escaped = json_line.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(
+            stdin,
+            "add-generic-password -U -s \"{CODEX_KEYCHAIN_SERVICE}\" -a \"{account_key}\" -w \"{escaped}\""
+        );
+    }
+    let _ = child.wait();
     Ok(())
 }
 

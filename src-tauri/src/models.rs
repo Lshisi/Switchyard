@@ -297,7 +297,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             hide_accounts_masked: false,
             clipboard_clear_seconds: 30,
-            use_os_keyring_for_master_key: true,
+            use_os_keyring_for_master_key: false,
             codex_warmup_enabled: false,
             codex_warmup_on_reset: true,
             codex_warmup_daily_time: "08:30".to_owned(),

@@ -141,43 +141,60 @@ fn validate_secret_ref(secret_ref: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn has_existing_vault_envelopes(app_data_dir: &Path) -> bool {
+    let vault_dir = app_data_dir.join("vault");
+    let Ok(entries) = fs::read_dir(vault_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".enc.json"))
+    })
+}
+
 fn load_or_create_master_key(
     app_data_dir: &Path,
     prefer_os_keyring: bool,
 ) -> AppResult<([u8; 32], String)> {
     let key_file_path = app_data_dir.join(MASTER_KEY_FILE);
 
-    if prefer_os_keyring {
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-            match entry.get_password() {
-                Ok(b64) => {
-                    if let Ok(key) = decode_master_key(&b64) {
-                        return Ok((key, "os_keyring".to_owned()));
-                    }
-                }
-                Err(keyring::Error::NoEntry) => {
-                    // Reuse existing fallback file key if present before generating fresh key.
-                    let key = if key_file_path.is_file() {
-                        read_key_file(&key_file_path)?
-                    } else {
-                        generate_key()
-                    };
-                    if entry.set_password(&B64.encode(key)).is_ok() {
-                        return Ok((key, "os_keyring".to_owned()));
-                    }
-                }
-                Err(_) => {
-                    // Fall through to 0600 private key file when OS keyring is denied/unavailable.
-                }
-            }
-        }
-    }
-
+    // 1. Always prefer local 0600 keyfile when already present (zero OS Keychain prompts
+    //    across app rebuilds / updates on macOS, matching cockpit-tools & magpie).
     if key_file_path.is_file() {
         let key = read_key_file(&key_file_path)?;
         return Ok((key, "local_keyfile_0600".to_owned()));
     }
 
+    // 2. Seamless one-time migration for upgrades from v0.1.0 that stored the master key
+    //    in OS Keychain: read it once, persist to 0600 `vault.key`, and never trigger
+    //    macOS Keychain prompts again on future launches/updates.
+    let has_envelopes = has_existing_vault_envelopes(app_data_dir);
+    let should_try_legacy_keyring =
+        has_envelopes || (cfg!(not(target_os = "macos")) && prefer_os_keyring);
+    if should_try_legacy_keyring {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+            match entry.get_password() {
+                Ok(b64) => {
+                    if let Ok(key) = decode_master_key(&b64) {
+                        write_private_atomic(&key_file_path, B64.encode(key).as_bytes())?;
+                        let _ = entry.delete_credential();
+                        return Ok((key, "local_keyfile_0600".to_owned()));
+                    }
+                }
+                Err(keyring::Error::NoEntry) => {}
+                Err(_) if has_envelopes => {
+                    return Err(AppError::Vault(
+                        "检测到旧版密库主密钥位于系统钥匙串，请在系统弹窗中点击一次「允许」完成本地迁移（迁移后不再弹窗）".to_owned(),
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // 3. Fresh install: create 0600 local master key directly without touching OS Keychain.
     let key = generate_key();
     let encoded = B64.encode(key);
     write_private_atomic(&key_file_path, encoded.as_bytes())?;
