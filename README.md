@@ -4,6 +4,10 @@
   <h1>Switchyard</h1>
 
   <p>
+    <b>简体中文</b> · <a href="README_EN.md">English</a>
+  </p>
+
+  <p>
     <strong>面向重度 AI 编程开发者的桌面工作台 —— 官方号 100% 零反代直连，多中转一站聚合，Codex &amp; Antigravity 额度与用量一屏掌控。</strong>
   </p>
 
@@ -34,7 +38,7 @@
 
   <br />
 
-  <img src="docs/screenshots/codex-accounts.png" width="760" alt="Switchyard Codex 账号池与实时额度主界面" />
+  <img src="assets/screenshots/codex-accounts.png" width="760" alt="Switchyard Codex 账号池与实时额度主界面" />
 </div>
 
 ---
@@ -62,7 +66,7 @@
 <table>
   <tr>
     <td width="270" align="center" valign="middle">
-      <img src="docs/screenshots/tray-popover.png" width="248" alt="Switchyard 菜单栏额度浮窗" />
+      <img src="assets/screenshots/tray-popover.png" width="248" alt="Switchyard 菜单栏额度浮窗" />
     </td>
     <td valign="middle">
       <ul>
@@ -80,7 +84,7 @@
 ### 2. Codex & Antigravity 账号池 —— 原生直连，密码与 2FA 随手可查
 
 <div align="center">
-  <img src="docs/screenshots/antigravity-accounts.png" width="760" alt="Antigravity 桌面端官方账号管理与双族额度展示" />
+  <img src="assets/screenshots/antigravity-accounts.png" width="760" alt="Antigravity 桌面端官方账号管理与双族额度展示" />
 </div>
 
 - **Codex 官方账号**：支持「一键导入本机已登录账号」与「官方 OAuth 浏览器登录」，实时展示 **5h / 周 / Spark 额度** 与重置倒计时；支持独立禁用/启用（保留登录态但不参与自动刷新与预热）。
@@ -92,7 +96,7 @@
 ### 3. 多中转站轻路由 & 模型目录拖拽排序 —— 一个窗口用遍全网模型
 
 <div align="center">
-  <img src="docs/screenshots/codex-relays.png" width="760" alt="Codex 多中转站管理与模型目录拖拽排序" />
+  <img src="assets/screenshots/codex-relays.png" width="760" alt="Codex 多中转站管理与模型目录拖拽排序" />
 </div>
 
 - **官方直连与中转聚合彻底解耦**：官方账号永远纯直连；仅当你勾选启用多个第三方 Responses API 中转站（如 OpenRouter、DeepSeek 等）并点击「切换为中转」时，由本机 `127.0.0.1` 轻路由按模型归属精准分发，**在一个 Codex 窗口即可自由切换所有已启用中转站的全部模型**。
@@ -103,7 +107,7 @@
 ### 4. 双端本地用量与等效花费看板 —— 每一分订阅都看得清清楚楚
 
 <div align="center">
-  <img src="docs/screenshots/usage-dashboard.png" width="760" alt="Codex 与 Antigravity 双端本地用量与等效花费看板" />
+  <img src="assets/screenshots/usage-dashboard.png" width="760" alt="Codex 与 Antigravity 双端本地用量与等效花费看板" />
 </div>
 
 - **零代理、零入侵的增量扫描**：直接读取本机 Codex 与 Antigravity 会话日志，带文件 `mtime` 缓存，毫秒级刷新，绝不拦截任何网络请求。
@@ -114,7 +118,7 @@
 ### 5. 鹈鹕骑自行车 SVG 同模型实测 —— 画质、真伪与速度一测便知
 
 <div align="center">
-  <img src="docs/screenshots/pelican-benchmark.png" width="760" alt="鹈鹕骑自行车 SVG 2D 动画同模型对比实测" />
+  <img src="assets/screenshots/pelican-benchmark.png" width="760" alt="鹈鹕骑自行车 SVG 2D 动画同模型对比实测" />
 </div>
 
 - **用经典的「鹈鹕骑自行车」一眼辨别模型实力**：支持同时勾选多个官方账号与第三方中转站，**一键对齐相同模型**，并可为每个目标独立设置思考强度（低 / 中 / 高）。
@@ -191,8 +195,6 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 pnpm build
 pnpm tauri build
 ```
-
-更多系统架构、模块划分与数据模型说明，请参阅 [架构与开发方案](docs/DEVELOPMENT.md)。
 
 ---
 

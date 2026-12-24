@@ -17,5 +17,6 @@ src-tauri/gen/schemas/
 *.enc.json
 vault.key
 
-# Local AI agent skills
+# Local AI agent skills & internal docs
 .agents/
+docs/DEVELOPMENT.md
