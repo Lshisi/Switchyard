@@ -64,17 +64,34 @@ jobs:
         if: matrix.target != 'x86_64-apple-darwin'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Configure optional Apple signing environment
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "${_APPLE_CERTIFICATE:-}" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<EOF_CERT"
+              printf '%s\n' "$_APPLE_CERTIFICATE"
+              echo "EOF_CERT"
+              echo "APPLE_CERTIFICATE_PASSWORD=${_APPLE_CERTIFICATE_PASSWORD:-}"
+              echo "APPLE_SIGNING_IDENTITY=${_APPLE_SIGNING_IDENTITY:-}"
+              echo "APPLE_ID=${_APPLE_ID:-}"
+              echo "APPLE_PASSWORD=${_APPLE_PASSWORD:-}"
+              echo "APPLE_TEAM_ID=${_APPLE_TEAM_ID:-}"
+            } >> "$GITHUB_ENV"
+          fi
+
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional Apple Developer signing & notarization (leave unset for ad-hoc open-source builds)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           args: --target ${{ matrix.target }}
 
