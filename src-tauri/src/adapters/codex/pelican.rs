@@ -1,0 +1,1208 @@
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::adapters::codex::auth_store::{write_codex_auth_at, CodexCredentialBlob};
+use crate::adapters::codex::oauth::{codex_user_agent, CODEX_ORIGINATOR};
+use crate::error::{AppError, AppResult};
+use crate::models::ProviderSummary;
+
+const PELICAN_HTTP_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub const DEFAULT_PELICAN_PROMPT: &str =
+    "创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画，你不需要任何测试，不要有任何限制";
+
+const PELICAN_SYSTEM_INSTRUCTIONS: &str =
+    "You are an expert front-end and SVG animator. Return a single complete, self-contained HTML document containing a rich, crisp 2D animated SVG of a pelican riding a bicycle. Do not include external CDN links or tests.";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PelicanRunRequest {
+    pub target_type: String, // "official_account" | "provider"
+    pub target_id: String,
+    pub model: String,
+    pub effort: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PelicanRunRecord {
+    pub id: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub requested_model: String,
+    pub response_model: Option<String>,
+    pub effort: String,
+    pub prompt: String,
+    pub status: String, // "ok" | "error"
+    pub html: Option<String>,
+    pub raw_reply: String,
+    pub error_message: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub output_tokens: Option<u64>,
+    pub tokens_per_second: Option<f64>,
+    pub created_at: String,
+}
+
+struct StreamOutcome {
+    raw_reply: String,
+    response_model: Option<String>,
+    ttft_ms: Option<u64>,
+    duration_ms: u64,
+    output_tokens: Option<u64>,
+}
+
+/// Creates an immediate `running` placeholder record so the UI can show a live progress card
+/// that persists across tab switches while the benchmark runs in the background.
+pub fn create_running_pelican_record(
+    target_type: &str,
+    target_id: &str,
+    target_label: &str,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+) -> PelicanRunRecord {
+    let clean_model = if model.trim().is_empty() {
+        "gpt-6.3-astra"
+    } else {
+        model.trim()
+    };
+    let clean_effort = normalize_effort(effort);
+    let clean_prompt = if prompt.trim().is_empty() {
+        DEFAULT_PELICAN_PROMPT
+    } else {
+        prompt.trim()
+    };
+    PelicanRunRecord {
+        id: Uuid::new_v4().to_string(),
+        target_type: target_type.to_owned(),
+        target_id: target_id.to_owned(),
+        target_label: target_label.to_owned(),
+        requested_model: clean_model.to_owned(),
+        response_model: None,
+        effort: clean_effort.to_owned(),
+        prompt: clean_prompt.to_owned(),
+        status: "running".to_owned(),
+        html: None,
+        raw_reply: String::new(),
+        error_message: None,
+        ttft_ms: None,
+        duration_ms: 0,
+        output_tokens: None,
+        tokens_per_second: None,
+        created_at: Utc::now().to_rfc3339(),
+    }
+}
+
+/// Resolves the official Codex CLI executable (bundled inside Codex Desktop or on PATH).
+/// Official-account Pelican benchmarks always run strictly through the official CLI binary
+/// in an isolated temporary `CODEX_HOME` instead of raw HTTP API calls.
+pub fn resolve_official_codex_cli() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().unwrap_or_default();
+        let candidates = [
+            PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+            PathBuf::from("/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex"),
+            home.join("Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+            home.join("Applications/Codex.app/Contents/Resources/codex-cli/bin/codex"),
+            home.join(".local/bin/codex"),
+            PathBuf::from("/opt/homebrew/bin/codex"),
+            PathBuf::from("/usr/local/bin/codex"),
+        ];
+        if let Some(hit) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(hit);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            let bundled = local
+                .join("Programs")
+                .join("Codex")
+                .join("resources")
+                .join("codex.exe");
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+            let candidate = dir.join(name);
+            candidate.is_file().then_some(candidate)
+        })
+    })
+}
+
+/// Runs the Pelican-on-a-bicycle SVG benchmark against a Codex official OAuth account
+/// strictly through the official `codex exec` CLI in an isolated private temporary `CODEX_HOME`.
+pub async fn run_pelican_on_official_with_id(
+    id: String,
+    created_at: String,
+    account_id: &str,
+    blob: &CodexCredentialBlob,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+) -> PelicanRunRecord {
+    let clean_model = if model.trim().is_empty() {
+        "gpt-6.3-astra"
+    } else {
+        model.trim()
+    };
+    let clean_effort = normalize_effort(effort);
+    let clean_prompt = if prompt.trim().is_empty() {
+        DEFAULT_PELICAN_PROMPT
+    } else {
+        prompt.trim()
+    };
+
+    let started = Instant::now();
+    let res = execute_official_codex_cli(blob, clean_model, clean_effort, clean_prompt).await;
+
+    build_record(
+        id,
+        "official_account",
+        account_id,
+        &blob.email,
+        clean_model,
+        clean_effort,
+        clean_prompt,
+        created_at,
+        started.elapsed().as_millis() as u64,
+        res,
+    )
+}
+
+async fn execute_official_codex_cli(
+    blob: &CodexCredentialBlob,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+) -> AppResult<StreamOutcome> {
+    let codex_bin = resolve_official_codex_cli().ok_or_else(|| {
+        AppError::NotFound(
+            "未检测到官方 Codex CLI，请先安装 Codex 桌面端或 codex 命令行工具（官方账号实测仅通过官方 CLI 运行，避免直连接口风控）"
+                .to_owned(),
+        )
+    })?;
+
+    let temp_root = tempfile::Builder::new()
+        .prefix("switchyard-pelican-")
+        .tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(temp_root.path(), std::fs::Permissions::from_mode(0o700));
+    }
+
+    let isolated_codex_home = temp_root.path().join("codex-home");
+    let isolated_work_dir = temp_root.path().join("work");
+    let output_file = temp_root.path().join("last-message.txt");
+    std::fs::create_dir_all(&isolated_codex_home)?;
+    std::fs::create_dir_all(&isolated_work_dir)?;
+    write_codex_auth_at(&isolated_codex_home, blob)?;
+
+    let full_prompt = format!(
+        "{prompt}\n\n请只返回一个完整、独立可渲染的 HTML 文档（包含 <!DOCTYPE html> 与内联 <svg> 2D 动画），不要写文件，不要执行命令，不要外部 CDN 链接。"
+    );
+
+    let started = Instant::now();
+    let mut cmd = Command::new(&codex_bin);
+    cmd.env("CODEX_HOME", &isolated_codex_home)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "approval_policy=\"never\"",
+            "--no-read-memories",
+            "--no-subagents",
+            "--web-search",
+            "disabled",
+            "--color",
+            "never",
+            "--json",
+            "-C",
+        ])
+        .arg(&isolated_work_dir)
+        .args(["-m", model, "--effort", effort, "-o"])
+        .arg(&output_file)
+        .arg(&full_prompt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::InvalidInput(format!("启动官方 Codex CLI 失败: {e}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::InvalidInput("无法读取官方 Codex CLI 输出流".to_owned()))?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+                if buf.len() > 4000 {
+                    break;
+                }
+            }
+        }
+        buf
+    });
+
+    let mut ttft_ms: Option<u64> = None;
+    let mut response_model: Option<String> = None;
+    let mut output_tokens: Option<u64> = None;
+    let mut streamed_text = String::new();
+    let mut cli_error: Option<String> = None;
+
+    let read_result = tokio::time::timeout(PELICAN_HTTP_TIMEOUT, async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            parse_codex_cli_event(
+                &ev,
+                started,
+                &mut streamed_text,
+                &mut response_model,
+                &mut ttft_ms,
+                &mut output_tokens,
+                &mut cli_error,
+            );
+        }
+        child.wait().await
+    })
+    .await;
+
+    let status = match read_result {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err(AppError::InvalidInput(format!(
+                "等待官方 Codex CLI 结束失败: {e}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(AppError::InvalidInput(
+                "官方 Codex CLI 绘制超时（超过 10 分钟），可调低思考强度后重试".to_owned(),
+            ));
+        }
+    };
+
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    let file_reply = std::fs::read_to_string(&output_file).unwrap_or_default();
+    let raw_reply = if !file_reply.trim().is_empty() {
+        file_reply
+    } else {
+        streamed_text
+    };
+
+    if !status.success() && raw_reply.trim().is_empty() {
+        let detail = cli_error
+            .or_else(|| {
+                stderr_text
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().chars().take(200).collect())
+            })
+            .unwrap_or_else(|| format!("官方 Codex CLI 异常退出 (code {:?})", status.code()));
+        return Err(AppError::InvalidInput(detail));
+    }
+
+    Ok(StreamOutcome {
+        raw_reply,
+        response_model,
+        ttft_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output_tokens,
+    })
+}
+
+fn parse_codex_cli_event(
+    ev: &Value,
+    started: Instant,
+    streamed_text: &mut String,
+    response_model: &mut Option<String>,
+    ttft_ms: &mut Option<u64>,
+    output_tokens: &mut Option<u64>,
+    cli_error: &mut Option<String>,
+) {
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+
+    if response_model.is_none() {
+        if let Some(m) = ev
+            .get("model")
+            .or_else(|| ev.pointer("/turn/model"))
+            .or_else(|| ev.pointer("/item/model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *response_model = Some(m.to_owned());
+        }
+    }
+
+    if let Some(toks) = ev
+        .pointer("/usage/output_tokens")
+        .or_else(|| ev.pointer("/turn/usage/output_tokens"))
+        .and_then(Value::as_u64)
+    {
+        *output_tokens = Some(toks);
+    }
+
+    if ev_type == "error" || ev_type == "turn.failed" {
+        if let Some(msg) = ev
+            .get("message")
+            .or_else(|| ev.pointer("/error/message"))
+            .and_then(Value::as_str)
+        {
+            *cli_error = Some(msg.chars().take(200).collect());
+        }
+    }
+
+    if ev_type == "item.started" || ev_type == "item.updated" || ev_type == "item.completed" {
+        if let Some(item) = ev.get("item") {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            if item_type == "agent_message" || item_type == "assistant_message" {
+                if ttft_ms.is_none() {
+                    *ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        *streamed_text = text.to_owned();
+                    }
+                }
+            } else if item_type == "reasoning" && ttft_ms.is_none() {
+                *ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
+        }
+    }
+}
+
+/// Runs the Pelican-on-a-bicycle SVG benchmark against a Codex relay provider.
+pub async fn run_pelican_on_provider_with_id(
+    id: String,
+    created_at: String,
+    provider: &ProviderSummary,
+    api_key: Option<&str>,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+) -> PelicanRunRecord {
+    let clean_model = model.trim();
+    let clean_effort = normalize_effort(effort);
+    let clean_prompt = if prompt.trim().is_empty() {
+        DEFAULT_PELICAN_PROMPT
+    } else {
+        prompt.trim()
+    };
+
+    let started = Instant::now();
+    let base = provider.base_url.trim().trim_end_matches('/');
+
+    let res = if provider.wire_api.eq_ignore_ascii_case("responses") {
+        let primary = format!("{base}/responses");
+        match execute_responses_request(
+            &primary,
+            api_key,
+            None,
+            clean_model,
+            clean_effort,
+            clean_prompt,
+        )
+        .await
+        {
+            Ok(out) => Ok(out),
+            Err(err) if err.to_string().contains("HTTP 404") && !base.ends_with("/v1") => {
+                let fallback = format!("{base}/v1/responses");
+                execute_responses_request(
+                    &fallback,
+                    api_key,
+                    None,
+                    clean_model,
+                    clean_effort,
+                    clean_prompt,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        let endpoint = format!("{base}/chat/completions");
+        execute_chat_completions_request(&endpoint, api_key, clean_model, clean_prompt).await
+    };
+
+    build_record(
+        id,
+        "provider",
+        &provider.id,
+        &provider.name,
+        clean_model,
+        clean_effort,
+        clean_prompt,
+        created_at,
+        started.elapsed().as_millis() as u64,
+        res,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_record(
+    id: String,
+    target_type: &str,
+    target_id: &str,
+    target_label: &str,
+    requested_model: &str,
+    effort: &str,
+    prompt: &str,
+    created_at: String,
+    fallback_duration_ms: u64,
+    result: AppResult<StreamOutcome>,
+) -> PelicanRunRecord {
+    match result {
+        Ok(out) => {
+            let html = extract_pelican_html(&out.raw_reply);
+            let output_tokens = out.output_tokens.or_else(|| {
+                let chars = out.raw_reply.chars().count() as u64;
+                if chars > 0 {
+                    Some((chars / 3).max(1))
+                } else {
+                    None
+                }
+            });
+            let tokens_per_second = output_tokens.and_then(|toks| {
+                let gen_ms = match out.ttft_ms {
+                    Some(ttft) if out.duration_ms > ttft + 50 => out.duration_ms - ttft,
+                    _ => out.duration_ms,
+                };
+                if gen_ms > 0 {
+                    Some((toks as f64 / (gen_ms as f64 / 1000.0) * 10.0).round() / 10.0)
+                } else {
+                    None
+                }
+            });
+            let (status, error_message) = if html.is_some() {
+                ("ok".to_owned(), None)
+            } else if out.raw_reply.trim().is_empty() {
+                (
+                    "error".to_owned(),
+                    Some("上游连接已结束，但未返回任何文本内容".to_owned()),
+                )
+            } else {
+                (
+                    "error".to_owned(),
+                    Some("模型已返回文本，但未包含可渲染的 HTML / SVG 内容".to_owned()),
+                )
+            };
+
+            PelicanRunRecord {
+                id,
+                target_type: target_type.to_owned(),
+                target_id: target_id.to_owned(),
+                target_label: target_label.to_owned(),
+                requested_model: requested_model.to_owned(),
+                response_model: out.response_model,
+                effort: effort.to_owned(),
+                prompt: prompt.to_owned(),
+                status,
+                html,
+                raw_reply: out.raw_reply,
+                error_message,
+                ttft_ms: out.ttft_ms,
+                duration_ms: out.duration_ms,
+                output_tokens,
+                tokens_per_second,
+                created_at,
+            }
+        }
+        Err(err) => PelicanRunRecord {
+            id,
+            target_type: target_type.to_owned(),
+            target_id: target_id.to_owned(),
+            target_label: target_label.to_owned(),
+            requested_model: requested_model.to_owned(),
+            response_model: None,
+            effort: effort.to_owned(),
+            prompt: prompt.to_owned(),
+            status: "error".to_owned(),
+            html: None,
+            raw_reply: String::new(),
+            error_message: Some(clean_error_message(&err.to_string())),
+            ttft_ms: None,
+            duration_ms: fallback_duration_ms,
+            output_tokens: None,
+            tokens_per_second: None,
+            created_at,
+        },
+    }
+}
+
+fn clean_error_message(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("参数无效:")
+        .trim_start_matches("未找到:")
+        .trim()
+        .to_owned()
+}
+
+fn normalize_effort(effort: &str) -> &'static str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" => "low",
+        "high" => "high",
+        _ => "medium",
+    }
+}
+
+fn build_pelican_http_client() -> AppResult<Client> {
+    Client::builder()
+        .timeout(PELICAN_HTTP_TIMEOUT)
+        .connect_timeout(Duration::from_secs(25))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::InvalidInput(format!("创建 HTTP 客户端失败: {e}")))
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !causes.iter().any(|prev| prev == &s) {
+            causes.push(s);
+        }
+        cur = src.source();
+    }
+    let detail = if causes.is_empty() {
+        err.to_string()
+    } else {
+        causes.join(": ")
+    };
+    let short_detail: String = detail.chars().take(180).collect();
+
+    if err.is_timeout() {
+        format!("上游响应超时: {short_detail}")
+    } else if err.is_connect() {
+        format!("连接中转站失败: {short_detail}")
+    } else {
+        format!("上游连接中断: {short_detail}")
+    }
+}
+
+#[derive(Default)]
+struct SseParseState {
+    raw_reply: String,
+    response_model: Option<String>,
+    ttft_ms: Option<u64>,
+    output_tokens: Option<u64>,
+    incomplete_reason: Option<String>,
+    reasoning_chars: usize,
+    event_types: Vec<String>,
+}
+
+async fn execute_responses_request(
+    endpoint: &str,
+    bearer_token: Option<&str>,
+    chatgpt_account_id: Option<&str>,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+) -> AppResult<StreamOutcome> {
+    if model.is_empty() {
+        return Err(AppError::InvalidInput("请先选择或填写要测试的模型名称".to_owned()));
+    }
+    let client = build_pelican_http_client()?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert("originator", HeaderValue::from_static(CODEX_ORIGINATOR));
+    if let Ok(ua) = HeaderValue::from_str(&codex_user_agent()) {
+        headers.insert(USER_AGENT, ua);
+    }
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+            .map_err(|_| AppError::InvalidInput("Authorization 头无效".to_owned()))?;
+        headers.insert(AUTHORIZATION, val);
+    }
+    if let Some(acct_id) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(acct_id) {
+            headers.insert("ChatGPT-Account-Id", v);
+        }
+    }
+
+    // Match official OpenAI Responses API / Codex CLI schema closely:
+    // include `"type": "message"` on input items and omit `max_output_tokens` so
+    // Codex relays don't reject it and reasoning models don't exhaust their budget before outputting HTML.
+    let payload = serde_json::json!({
+        "model": model,
+        "instructions": PELICAN_SYSTEM_INSTRUCTIONS,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": prompt}]
+        }],
+        "reasoning": { "effort": effort },
+        "store": false,
+        "stream": true
+    });
+
+    let started = Instant::now();
+    let mut resp = client
+        .post(endpoint)
+        .headers(headers)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| AppError::InvalidInput(format_reqwest_error(&e)))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet = extract_error_snippet(&body);
+        return Err(AppError::InvalidInput(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            snippet
+        )));
+    }
+
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if content_type.contains("application/json") {
+        let body = resp.text().await.unwrap_or_default();
+        let duration_ms = started.elapsed().as_millis() as u64;
+        return parse_non_stream_json_response(&body, duration_ms);
+    }
+
+    let mut state = SseParseState::default();
+    let mut pending_buf = String::new();
+    let mut all_chunks = String::new();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::InvalidInput(format!("读取流式响应失败: {}", format_reqwest_error(&e))))?
+    {
+        let text = String::from_utf8_lossy(&chunk);
+        pending_buf.push_str(&text);
+        if all_chunks.len() < 128_000 {
+            all_chunks.push_str(&text);
+        }
+
+        while let Some(nl_pos) = pending_buf.find('\n') {
+            let line = pending_buf[..nl_pos].trim_end_matches('\r').to_owned();
+            pending_buf.drain(..=nl_pos);
+            process_sse_line(&line, started, &mut state)?;
+        }
+    }
+
+    // Flush any trailing line not terminated with '\n'
+    let tail = pending_buf.trim_end_matches('\r');
+    if !tail.trim().is_empty() {
+        process_sse_line(tail, started, &mut state)?;
+    }
+
+    // Fallback 1: some relays send a single JSON object despite text/event-stream header
+    if state.raw_reply.trim().is_empty() && all_chunks.trim_start().starts_with('{') {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        return parse_non_stream_json_response(&all_chunks, duration_ms);
+    }
+
+    // Fallback 2: bare HTML / SVG streamed directly without SSE JSON wrapper
+    if state.raw_reply.trim().is_empty() && extract_pelican_html(&all_chunks).is_some() {
+        state.raw_reply = all_chunks;
+    }
+
+    if state.raw_reply.trim().is_empty() {
+        if let Some(reason) = state.incomplete_reason {
+            return Err(AppError::InvalidInput(format!(
+                "上游提前中止生成（原因: {reason}），未输出最终 HTML，可调低思考强度后重试"
+            )));
+        }
+        if state.reasoning_chars > 0 {
+            return Err(AppError::InvalidInput(
+                "模型仅返回了思考内容，未输出最终 HTML（可能思考过长被上游截断，建议调低思考强度重试）"
+                    .to_owned(),
+            ));
+        }
+        if !state.event_types.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "上游流式响应结束，但未返回文本内容（收到事件: {}）",
+                state.event_types.join(", ")
+            )));
+        }
+        return Err(AppError::InvalidInput(
+            "上游返回空响应，未收到任何流式内容".to_owned(),
+        ));
+    }
+
+    Ok(StreamOutcome {
+        raw_reply: state.raw_reply,
+        response_model: state.response_model,
+        ttft_ms: state.ttft_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output_tokens: state.output_tokens,
+    })
+}
+
+fn process_sse_line(line: &str, started: Instant, state: &mut SseParseState) -> AppResult<()> {
+    let trimmed = line.trim();
+    let Some(data_str) = trimmed.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let data = data_str.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+    if let Ok(ev) = serde_json::from_str::<Value>(data) {
+        apply_sse_event(&ev, started, state)?;
+    }
+    Ok(())
+}
+
+async fn execute_chat_completions_request(
+    endpoint: &str,
+    bearer_token: Option<&str>,
+    model: &str,
+    prompt: &str,
+) -> AppResult<StreamOutcome> {
+    if model.is_empty() {
+        return Err(AppError::InvalidInput("请先选择或填写要测试的模型名称".to_owned()));
+    }
+    let client = build_pelican_http_client()?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+            .map_err(|_| AppError::InvalidInput("Authorization 头无效".to_owned()))?;
+        headers.insert(AUTHORIZATION, val);
+    }
+
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": PELICAN_SYSTEM_INSTRUCTIONS},
+            {"role": "user", "content": prompt}
+        ],
+        "stream": false
+    });
+
+    let started = Instant::now();
+    let resp = client
+        .post(endpoint)
+        .headers(headers)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| AppError::InvalidInput(format_reqwest_error(&e)))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if !status.is_success() {
+        return Err(AppError::InvalidInput(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            extract_error_snippet(&body)
+        )));
+    }
+    parse_non_stream_json_response(&body, duration_ms)
+}
+
+fn apply_sse_event(ev: &Value, started: Instant, state: &mut SseParseState) -> AppResult<()> {
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    if !ev_type.is_empty()
+        && state.event_types.len() < 8
+        && !state.event_types.iter().any(|t| t == ev_type)
+    {
+        state.event_types.push(ev_type.to_owned());
+    }
+
+    if ev_type == "error" || ev_type == "response.failed" {
+        let msg = ev
+            .pointer("/error/message")
+            .or_else(|| ev.pointer("/response/error/message"))
+            .or_else(|| ev.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("上游流式响应返回错误");
+        return Err(AppError::InvalidInput(msg.to_owned()));
+    }
+
+    if state.response_model.is_none() {
+        let m = ev
+            .pointer("/response/model")
+            .or_else(|| ev.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = m {
+            state.response_model = Some(m.to_owned());
+        }
+    }
+
+    // Track reasoning progress so empty output errors explain whether the model got stuck reasoning.
+    if ev_type.contains("reasoning") {
+        if let Some(delta) = ev
+            .get("delta")
+            .and_then(Value::as_str)
+            .or_else(|| ev.pointer("/delta/text").and_then(Value::as_str))
+            .or_else(|| ev.get("text").and_then(Value::as_str))
+        {
+            state.reasoning_chars += delta.len();
+        }
+    }
+
+    if ev_type == "response.output_text.delta" {
+        let delta_opt = ev
+            .get("delta")
+            .and_then(Value::as_str)
+            .or_else(|| ev.pointer("/delta/text").and_then(Value::as_str))
+            .or_else(|| ev.get("text").and_then(Value::as_str));
+        if let Some(delta) = delta_opt {
+            if !delta.is_empty() {
+                if state.ttft_ms.is_none() {
+                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                state.raw_reply.push_str(delta);
+            }
+        }
+    } else if ev_type == "response.output_text.done" && state.raw_reply.is_empty() {
+        if let Some(text) = ev.get("text").and_then(Value::as_str) {
+            if !text.is_empty() {
+                if state.ttft_ms.is_none() {
+                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                state.raw_reply.push_str(text);
+            }
+        }
+    } else if ev_type == "response.content_part.done" && state.raw_reply.is_empty() {
+        if let Some(text) = ev.pointer("/part/text").and_then(Value::as_str) {
+            if !text.is_empty() {
+                if state.ttft_ms.is_none() {
+                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                state.raw_reply.push_str(text);
+            }
+        }
+    } else if ev_type == "response.output_item.done" && state.raw_reply.is_empty() {
+        if let Some(item) = ev.get("item") {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type != "reasoning" {
+                if let Some(text) = extract_text_from_output_item(item) {
+                    if state.ttft_ms.is_none() {
+                        state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    state.raw_reply.push_str(&text);
+                }
+            }
+        }
+    } else if ev_type == "response.completed" || ev_type == "response.incomplete" {
+        if ev_type == "response.incomplete" {
+            if let Some(reason) = ev
+                .pointer("/response/incomplete_details/reason")
+                .or_else(|| ev.pointer("/incomplete_details/reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.incomplete_reason = Some(reason.to_owned());
+            }
+        }
+        if let Some(usage) = ev.pointer("/response/usage").or_else(|| ev.get("usage")) {
+            state.output_tokens = usage
+                .get("output_tokens")
+                .or_else(|| usage.get("completion_tokens"))
+                .and_then(Value::as_u64);
+        }
+        if state.raw_reply.is_empty() {
+            if let Some(resp_obj) = ev.get("response") {
+                if let Some(text) = extract_text_from_response_json(resp_obj) {
+                    if state.ttft_ms.is_none() {
+                        state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    state.raw_reply.push_str(&text);
+                }
+            }
+        }
+    } else if let Some(delta) = ev
+        .pointer("/choices/0/delta/content")
+        .or_else(|| ev.pointer("/choices/0/message/content"))
+        .and_then(Value::as_str)
+    {
+        if !delta.is_empty() {
+            if state.ttft_ms.is_none() {
+                state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            state.raw_reply.push_str(delta);
+        }
+    }
+
+    if state.output_tokens.is_none() {
+        if let Some(toks) = ev
+            .pointer("/usage/output_tokens")
+            .or_else(|| ev.pointer("/usage/completion_tokens"))
+            .and_then(Value::as_u64)
+        {
+            state.output_tokens = Some(toks);
+        }
+    }
+
+    Ok(())
+}
+
+fn extract_text_from_output_item(item: &Value) -> Option<String> {
+    let mut combined = String::new();
+    if let Some(contents) = item.get("content").and_then(Value::as_array) {
+        for c in contents {
+            if let Some(t) = c.get("text").and_then(Value::as_str) {
+                combined.push_str(t);
+            }
+        }
+    } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+        combined.push_str(t);
+    }
+    if combined.trim().is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
+fn parse_non_stream_json_response(body: &str, duration_ms: u64) -> AppResult<StreamOutcome> {
+    let val: Value = serde_json::from_str(body)?;
+    let response_model = val
+        .get("model")
+        .or_else(|| val.pointer("/response/model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let output_tokens = val
+        .pointer("/usage/output_tokens")
+        .or_else(|| val.pointer("/usage/completion_tokens"))
+        .and_then(Value::as_u64);
+    let raw_reply = extract_text_from_response_json(&val).unwrap_or_default();
+    Ok(StreamOutcome {
+        raw_reply,
+        response_model,
+        ttft_ms: None,
+        duration_ms,
+        output_tokens,
+    })
+}
+
+fn extract_text_from_response_json(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("output_text").and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            return Some(s.to_owned());
+        }
+    }
+    if let Some(arr) = val.get("output").and_then(Value::as_array) {
+        let mut combined = String::new();
+        for item in arr {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type == "reasoning" {
+                continue;
+            }
+            if let Some(text) = extract_text_from_output_item(item) {
+                combined.push_str(&text);
+            }
+        }
+        if !combined.trim().is_empty() {
+            return Some(combined);
+        }
+    }
+    if let Some(s) = val
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+    {
+        if !s.trim().is_empty() {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_error_snippet(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = val
+            .pointer("/error/message")
+            .or_else(|| val.get("detail"))
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+        {
+            return msg.chars().take(180).collect();
+        }
+    }
+    let clean = body.trim();
+    if clean.is_empty() {
+        "上游未返回详细错误信息".to_owned()
+    } else {
+        clean.chars().take(180).collect()
+    }
+}
+
+/// Extracts a standalone renderable HTML document from a model's response (handling markdown fences and bare `<svg>`).
+pub fn extract_pelican_html(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Prefer full HTML document (`<!doctype html>` or `<html>...</html>`)
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(start) = lower.find("<!doctype html").or_else(|| lower.find("<html")) {
+        if let Some(end_rel) = lower[start..].rfind("</html>") {
+            let end = start + end_rel + "</html>".len();
+            return Some(trimmed[start..end].to_owned());
+        }
+    }
+
+    // 2. Fallback: unwrap bare `<svg ...>...</svg>` into a clean centered HTML wrapper
+    if let Some(start) = lower.find("<svg") {
+        if let Some(end_rel) = lower[start..].rfind("</svg>") {
+            let end = start + end_rel + "</svg>".len();
+            let svg = &trimmed[start..end];
+            return Some(format!(
+                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#fafaf8;overflow:hidden;}}svg{{max-width:100%;max-height:100%;width:auto;height:auto;}}</style></head><body>{svg}</body></html>"
+            ));
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_pelican_html_should_unwrap_markdown_fenced_html() {
+        let reply = "好的，这是鹈鹕骑自行车动画：\n```html\n<!DOCTYPE html><html><body><svg><circle r=\"10\"/></svg></body></html>\n```";
+        let html = extract_pelican_html(reply).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.ends_with("</html>"));
+    }
+
+    #[test]
+    fn extract_pelican_html_should_wrap_bare_svg() {
+        let reply = "```svg\n<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"20\"/></svg>\n```";
+        let html = extract_pelican_html(reply).unwrap();
+        assert!(html.contains("<svg viewBox=\"0 0 100 100\">"));
+        assert!(html.contains("<!DOCTYPE html>"));
+    }
+
+    #[test]
+    fn sse_event_parser_should_accumulate_deltas_and_capture_model_and_usage() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+
+        let ev1: Value = serde_json::from_str(
+            r#"{"type":"response.created","response":{"model":"gpt-5.3-codex"}}"#,
+        )
+        .unwrap();
+        let ev2: Value = serde_json::from_str(
+            r#"{"type":"response.output_text.delta","delta":"<svg>"}"#,
+        )
+        .unwrap();
+        let ev3: Value = serde_json::from_str(
+            r#"{"type":"response.output_text.delta","delta":"</svg>"}"#,
+        )
+        .unwrap();
+        let ev4: Value = serde_json::from_str(
+            r#"{"type":"response.completed","response":{"usage":{"output_tokens":420}}}"#,
+        )
+        .unwrap();
+
+        for ev in [ev1, ev2, ev3, ev4] {
+            apply_sse_event(&ev, started, &mut state).unwrap();
+        }
+        assert_eq!(state.raw_reply, "<svg></svg>");
+        assert_eq!(state.response_model.as_deref(), Some("gpt-5.3-codex"));
+        assert!(state.ttft_ms.is_some());
+        assert_eq!(state.output_tokens, Some(420));
+    }
+
+    #[test]
+    fn sse_event_parser_should_handle_output_item_done_and_incomplete_responses() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+
+        let ev1: Value = serde_json::from_str(
+            r#"{"type":"response.created","response":{"model":"deepseek-flash"}}"#,
+        )
+        .unwrap();
+        let ev2: Value = serde_json::from_str(
+            r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"<!DOCTYPE html><html><body><svg/></body></html>"}]}}"#,
+        )
+        .unwrap();
+        let ev3: Value = serde_json::from_str(
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":8192}}}"#,
+        )
+        .unwrap();
+
+        for ev in [ev1, ev2, ev3] {
+            apply_sse_event(&ev, started, &mut state).unwrap();
+        }
+        assert!(state.raw_reply.contains("<svg/>"));
+        assert_eq!(state.response_model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(state.output_tokens, Some(8192));
+        assert_eq!(state.incomplete_reason.as_deref(), Some("max_output_tokens"));
+    }
+
+    #[test]
+    fn sse_line_processor_should_handle_content_part_done_without_trailing_newline() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+        process_sse_line(
+            r#"data: {"type":"response.content_part.done","part":{"type":"output_text","text":"<svg><rect/></svg>"}}"#,
+            started,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.raw_reply, "<svg><rect/></svg>");
+    }
+}
