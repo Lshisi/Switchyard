@@ -269,6 +269,10 @@ pub struct OperationLogEntry {
     pub created_at: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -283,6 +287,8 @@ pub struct AppSettings {
     pub codex_warmup_skip_paid_credits: bool,
     pub auto_switch_policy: String,
     pub windows_auto_reopen_codex: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -299,6 +305,7 @@ impl Default for AppSettings {
             codex_warmup_skip_paid_credits: true,
             auto_switch_policy: "notify_only".to_owned(),
             windows_auto_reopen_codex: false,
+            auto_check_updates: true,
         }
     }
 }

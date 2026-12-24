@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Archive,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   KeyRound,
   Link2,
@@ -21,7 +23,9 @@ import type {
   LanSyncStatus,
   OperationLogEntry,
   PairedPeerSummary,
+  UpdateCheckResult,
   UpdateLanPeerPolicyRequest,
+  UpdateProgressEvent,
 } from "../types/domain";
 import { EmptyState } from "./EmptyState";
 import { SegmentedControl } from "./SegmentedControl";
@@ -29,6 +33,9 @@ import { SegmentedControl } from "./SegmentedControl";
 interface Props {
   probe: EnvironmentProbe;
   settings: AppSettings;
+  appVersion: string;
+  updateInfo: UpdateCheckResult | null;
+  onUpdateInfoChange: (next: UpdateCheckResult | null) => void;
   lanSync: LanSyncStatus;
   pairedPeers: PairedPeerSummary[];
   backups: ConfigBackupRecord[];
@@ -44,9 +51,18 @@ interface Props {
 
 type SettingsSub = "general" | "lan" | "import" | "backups" | "logs";
 
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
 export function SettingsView({
   probe,
   settings,
+  appVersion,
+  updateInfo,
+  onUpdateInfoChange,
   lanSync,
   pairedPeers,
   backups,
@@ -61,6 +77,76 @@ export function SettingsView({
 }: Props) {
   const [sub, setSub] = useState<SettingsSub>("general");
   const [busy, setBusy] = useState(false);
+
+  // Version update state
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
+    null,
+  );
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<UpdateProgressEvent>("switchyard://update-progress", (ev) => {
+      if (!disposed) setUpdateProgress(ev.payload);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkForUpdates();
+      onUpdateInfoChange(res);
+      if (res.hasUpdate) {
+        onNotify(`发现新版本 v${res.latestVersion}`);
+      } else {
+        onNotify(res.statusMessage ?? `当前已是最新版本 v${res.currentVersion}`);
+      }
+    } catch (err) {
+      onNotify(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!updateInfo) return;
+    if (!updateInfo.assetUrl || !updateInfo.assetName) {
+      await api.openExternalUrl(updateInfo.releaseUrl);
+      return;
+    }
+    setInstallingUpdate(true);
+    setUpdateProgress({
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: updateInfo.assetSize,
+      percent: 0,
+    });
+    try {
+      const outcome = await api.downloadAndInstallUpdate(
+        updateInfo.assetUrl,
+        updateInfo.assetName,
+        updateInfo.checksumUrl,
+      );
+      onRefreshLogs();
+      onNotify(outcome.message);
+    } catch (err) {
+      setUpdateProgress(null);
+      onNotify(String(err));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
 
   // LAN sync state
   const [lanBusy, setLanBusy] = useState(false);
@@ -266,6 +352,154 @@ export function SettingsView({
 
       {sub === "general" && (
         <div className="space-y-4">
+          <div className="space-y-1.5">
+            <div className="px-1 section-label">版本与更新</div>
+            <div className="mg-group text-xs">
+              <div className="mg-row px-4 py-3 flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium">Switchyard</span>
+                    <span
+                      className="font-mono-num text-[11px] px-1.5 py-0.5 rounded"
+                      style={{ background: "var(--pill)", color: "var(--muted)" }}
+                    >
+                      v{appVersion}
+                    </span>
+                    {updateInfo?.hasUpdate && (
+                      <span
+                        className="font-mono-num text-[11px] px-1.5 py-0.5 rounded font-medium"
+                        style={{ background: "var(--fg)", color: "var(--bg)" }}
+                      >
+                        新版本 v{updateInfo.latestVersion}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5" style={{ color: "var(--muted)" }}>
+                    {updateInfo?.hasUpdate
+                      ? updateInfo.canSelfReplace
+                        ? "支持应用内下载、SHA-256 校验并自动替换重启"
+                        : "已匹配当前系统安装包，点击即可下载安装"
+                      : updateInfo?.statusMessage ??
+                        "通过 GitHub Releases 检查更新，默认后台静默检查"}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {updateInfo?.hasUpdate && (
+                    <button
+                      type="button"
+                      disabled={installingUpdate}
+                      className="mg-pill mg-pill-primary"
+                      onClick={() => void handleDownloadUpdate()}
+                    >
+                      <Download size={12} />
+                      {installingUpdate
+                        ? "更新中…"
+                        : updateInfo.canSelfReplace
+                          ? "下载并自动更新"
+                          : "下载安装包"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={checkingUpdate || installingUpdate}
+                    className="mg-pill"
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={checkingUpdate ? "animate-spin" : ""}
+                    />
+                    {checkingUpdate ? "检查中…" : "检查更新"}
+                  </button>
+                </div>
+              </div>
+
+              {updateProgress && installingUpdate && (
+                <div className="mg-row px-4 py-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between font-mono-num">
+                    <span style={{ color: "var(--fg-2)" }}>
+                      {updateProgress.stage === "verifying"
+                        ? "正在校验 SHA-256…"
+                        : updateProgress.stage === "installing"
+                          ? "正在应用更新…"
+                          : "正在下载安装包…"}
+                    </span>
+                    <span style={{ color: "var(--muted)" }}>
+                      {formatBytes(updateProgress.downloadedBytes)}
+                      {updateProgress.totalBytes
+                        ? ` / ${formatBytes(updateProgress.totalBytes)}`
+                        : ""}
+                      {updateProgress.percent !== null
+                        ? ` · ${updateProgress.percent}%`
+                        : ""}
+                    </span>
+                  </div>
+                  <div
+                    className="h-[4px] rounded-full overflow-hidden"
+                    style={{
+                      background:
+                        "color-mix(in srgb, var(--fg) 10%, transparent)",
+                    }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-all duration-200"
+                      style={{
+                        width: `${updateProgress.percent ?? 100}%`,
+                        background: "var(--fg)",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {updateInfo?.hasUpdate && (
+                <div className="mg-row px-4 py-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium" style={{ color: "var(--fg-2)" }}>
+                      v{updateInfo.latestVersion} 更新内容
+                    </span>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 hover:underline"
+                      style={{ color: "var(--muted)" }}
+                      onClick={() => void api.openExternalUrl(updateInfo.releaseUrl)}
+                    >
+                      GitHub Release
+                      <ExternalLink size={11} />
+                    </button>
+                  </div>
+                  {updateInfo.releaseNotes && (
+                    <pre
+                      className="m-0 max-h-24 overflow-y-auto whitespace-pre-wrap font-sans text-[11.5px] leading-relaxed"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      {updateInfo.releaseNotes}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              <div className="mg-row px-4 py-3 flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-medium">启动时自动检查更新</div>
+                  <div className="mt-0.5" style={{ color: "var(--muted)" }}>
+                    仅在发现新版本时于顶栏轻提示，不打断使用
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`mg-switch ${settings.autoCheckUpdates ? "on" : ""}`}
+                  onClick={() =>
+                    onUpdateSettings({
+                      autoCheckUpdates: !settings.autoCheckUpdates,
+                    })
+                  }
+                  aria-label="启动时自动检查更新"
+                />
+              </div>
+            </div>
+          </div>
+
           <div className="space-y-1.5">
             <div className="px-1 section-label">常规行为</div>
             <div className="mg-group text-xs">

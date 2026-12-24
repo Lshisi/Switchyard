@@ -183,6 +183,7 @@ export interface AppSettings {
   codexWarmupSkipPaidCredits: boolean;
   autoSwitchPolicy: "notify_only" | "reload_appserver" | "next_session" | string;
   windowsAutoReopenCodex: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export interface VaultStatus {
@@ -435,6 +436,34 @@ export interface UsageSummaryPayload {
   daily: UsageDailyPoint[];
   scannedFiles: number;
   updatedAt: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  checksumUrl: string | null;
+  canSelfReplace: boolean;
+  statusMessage: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "verifying" | "installing" | "ready" | string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
+export interface UpdateInstallOutcome {
+  mode: "self_restarting" | "opened_installer" | string;
+  message: string;
+  filePath: string;
 }
 
 export interface BootstrapPayload {

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Eye, EyeOff, RefreshCw } from "lucide-react";
+import { ArrowUpCircle, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { api } from "./lib/api";
 import type {
   AccountSummary,
   AppSettings,
   BootstrapPayload,
+  UpdateCheckResult,
 } from "./types/domain";
 import { SegmentedControl } from "./components/SegmentedControl";
 import { CodexView } from "./components/CodexView";
@@ -22,6 +23,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(
     null,
   );
@@ -53,7 +56,31 @@ export default function App() {
 
   useEffect(() => {
     void loadAll(false);
+    api
+      .getAppVersion()
+      .then(setAppVersion)
+      .catch(() => {});
   }, [loadAll]);
+
+  // Quiet Magpie-style startup update check (runs once after boot, silent on offline/404)
+  useEffect(() => {
+    if (!data?.settings.autoCheckUpdates) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api
+        .checkForUpdates()
+        .then((res) => {
+          if (!cancelled && res.hasUpdate) {
+            setUpdateInfo(res);
+          }
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [data?.settings.autoCheckUpdates]);
 
   useEffect(() => {
     let disposed = false;
@@ -158,6 +185,18 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0 -mr-1">
+          {updateInfo?.hasUpdate && (
+            <button
+              type="button"
+              className="mg-pill font-mono-num mr-1"
+              style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+              title={`发现新版本 v${updateInfo.latestVersion}，点击查看更新`}
+              onClick={() => setView("settings")}
+            >
+              <ArrowUpCircle size={12} />
+              v{updateInfo.latestVersion}
+            </button>
+          )}
           <button
             type="button"
             className={`mg-icon-btn ${masked ? "on" : ""}`}
@@ -311,6 +350,9 @@ export default function App() {
               <SettingsView
                 probe={data.probe}
                 settings={data.settings}
+                appVersion={appVersion}
+                updateInfo={updateInfo}
+                onUpdateInfoChange={setUpdateInfo}
                 lanSync={data.lanSync}
                 pairedPeers={data.pairedPeers}
                 backups={data.backups}

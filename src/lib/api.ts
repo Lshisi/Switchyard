@@ -31,6 +31,8 @@ import type {
   SwitchAccountResult,
   SyncProviderModelsResult,
   TotpCodeResult,
+  UpdateCheckResult,
+  UpdateInstallOutcome,
   UpdateLanPeerPolicyRequest,
   UpdateModelPreferenceRequest,
   UpdateProviderRequest,
@@ -208,6 +210,18 @@ export const api = {
     range: "today" | "7d" | "30d" | "all" = "7d",
     platform: "all" | "codex" | "antigravity" = "all",
   ) => invoke<UsageSummaryPayload>("get_usage_summary", { range, platform }),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  downloadAndInstallUpdate: (
+    assetUrl: string,
+    assetName: string,
+    checksumUrl?: string | null,
+  ) =>
+    invoke<UpdateInstallOutcome>("download_and_install_update", {
+      assetUrl,
+      assetName,
+      checksumUrl: checksumUrl ?? null,
+    }),
 
   openExternalUrl: async (url: string) => {
     await openUrl(url);

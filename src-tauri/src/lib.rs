@@ -237,6 +237,9 @@ pub fn run() {
             commands::resize_tray_popover,
             commands::refresh_tray_quotas_now,
             commands::get_usage_summary,
+            commands::get_app_version,
+            commands::check_for_updates,
+            commands::download_and_install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Switchyard Tauri application");

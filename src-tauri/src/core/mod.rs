@@ -5,6 +5,7 @@ pub mod lan_sync;
 pub mod probe;
 pub mod scheduler;
 pub mod totp;
+pub mod updater;
 pub mod usage;
 pub mod vault;
 pub mod warmup;
