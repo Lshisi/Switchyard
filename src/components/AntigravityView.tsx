@@ -144,7 +144,26 @@ export function AntigravityView({
       onRefreshLogs();
       onNotify(`已切至 ${maskEmail(acc.email, masked)} · ${res.reload.message}`);
     } catch (err) {
-      onNotify(String(err));
+      const msg = String(err);
+      if (msg.includes("活跃对话")) {
+        const confirmed = window.confirm(
+          "检测到 Antigravity 桌面端刚刚有活跃对话，是否仍强制重启桌面端完成切号？",
+        );
+        if (confirmed) {
+          try {
+            const res = await api.switchAntigravityAccount(acc.id, true);
+            onAccountsChange(res.accounts);
+            onBackupsChange(res.backups);
+            onRefreshLogs();
+            onNotify(`已切至 ${maskEmail(acc.email, masked)} · ${res.reload.message}`);
+            return;
+          } catch (retryErr) {
+            onNotify(String(retryErr));
+            return;
+          }
+        }
+      }
+      onNotify(msg);
     } finally {
       setSwitchingId(null);
     }

@@ -16,7 +16,8 @@ use crate::adapters::antigravity::credential::{
     AntigravityCredentialBlob, ANTIGRAVITY_VAULT_CREDENTIAL_KIND,
 };
 use crate::adapters::antigravity::process::{
-    launch_antigravity_desktop, reload_antigravity_desktop_service,
+    launch_antigravity_desktop, relaunch_antigravity_desktop_after_switch,
+    stop_antigravity_desktop_for_switch,
 };
 use crate::adapters::antigravity::quota::fetch_antigravity_quota_via_cli;
 use crate::adapters::codex::app_server::{relaunch_codex_desktop, reload_codex_app_server};
@@ -1221,7 +1222,7 @@ pub async fn refresh_antigravity_quota(
 }
 
 #[tauri::command]
-pub fn switch_antigravity_account(
+pub async fn switch_antigravity_account(
     app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
@@ -1234,8 +1235,9 @@ pub fn switch_antigravity_account(
         ));
     }
 
-    let (accounts, reload, backups) = {
-        let mut guard = lock_state(&state)?;
+    // 1. Validate & unseal target credential BEFORE stopping the desktop app
+    let (blob, app_data_dir) = {
+        let guard = lock_state(&state)?;
         let (_, cred_ref) = guard.db.get_account_credential_meta(&account_id)?;
         let cred_ref = cred_ref.ok_or_else(|| {
             AppError::InvalidInput("该账号尚未导入 Antigravity 登录凭据，请先在桌面端登录后导入".to_owned())
@@ -1244,14 +1246,35 @@ pub fn switch_antigravity_account(
             .vault
             .unseal::<AntigravityCredentialBlob>(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND)?
             .ok_or_else(|| AppError::InvalidInput("密库中未找到 Antigravity 凭据".to_owned()))?;
+        (blob, guard.app_data_dir.clone())
+    };
 
-        let backup = safe_switch_native_credential(&guard.app_data_dir, &gemini_dir, &blob)?;
+    // 2. Gracefully stop Antigravity Desktop first so its language_server cannot overwrite
+    //    the newly swapped credential during shutdown.
+    let stopped = stop_antigravity_desktop_for_switch().await;
+
+    // 3. Swap native credential atomically and verify read-back
+    let switch_res = safe_switch_native_credential(&app_data_dir, &gemini_dir, &blob);
+    let backup = match switch_res {
+        Ok(bk) => bk,
+        Err(err) => {
+            // If we stopped the running app but credential swap failed, relaunch it so user isn't left closed
+            if stopped.was_running {
+                let _ = relaunch_antigravity_desktop_after_switch(&stopped);
+            }
+            return Err(err);
+        }
+    };
+
+    // 4. Automatically launch / relaunch Antigravity Desktop with the new account
+    let reload = relaunch_antigravity_desktop_after_switch(&stopped);
+
+    let (accounts, backups) = {
+        let mut guard = lock_state(&state)?;
         if let Some(rec) = backup {
             guard.db.record_backup(&rec)?;
         }
-
         guard.active_antigravity_identity = Some(blob.email.trim().to_ascii_lowercase());
-        let reload = reload_antigravity_desktop_service();
 
         let _ = guard.db.append_log(
             "switch",
@@ -1266,7 +1289,7 @@ pub fn switch_antigravity_account(
             guard.active_antigravity_identity.as_deref(),
         );
         let backups = guard.db.list_backups(50)?;
-        (accounts, reload, backups)
+        (accounts, backups)
     };
     crate::refresh_tray_menu(&app);
 
