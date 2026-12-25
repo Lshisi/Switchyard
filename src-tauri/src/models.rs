@@ -332,6 +332,8 @@ pub struct EnvironmentProbe {
     pub antigravity_app_installed: bool,
     pub antigravity_data_dir: String,
     pub antigravity_data_exists: bool,
+    pub agy_cli_installed: bool,
+    pub agy_cli_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

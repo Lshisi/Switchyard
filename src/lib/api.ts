@@ -4,6 +4,7 @@ import type {
   AccountNotesPayload,
   AccountSummary,
   AccountWarmupStatus,
+  AgyCliStatus,
   AppSettings,
   ApplyProviderResult,
   BootstrapPayload,
@@ -222,6 +223,10 @@ export const api = {
       assetName,
       checksumUrl: checksumUrl ?? null,
     }),
+  getAgyCliStatus: (force = false) =>
+    invoke<AgyCliStatus>("get_agy_cli_status", { force }),
+  startAgyCliInstall: () => invoke<AgyCliStatus>("start_agy_cli_install"),
+  cancelAgyCliInstall: () => invoke<AgyCliStatus>("cancel_agy_cli_install"),
 
   openExternalUrl: async (url: string) => {
     await openUrl(url);

@@ -253,6 +253,9 @@ pub fn run() {
             commands::get_app_version,
             commands::check_for_updates,
             commands::download_and_install_update,
+            commands::get_agy_cli_status,
+            commands::start_agy_cli_install,
+            commands::cancel_agy_cli_install,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Switchyard Tauri application");

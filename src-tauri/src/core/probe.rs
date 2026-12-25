@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::adapters::antigravity::quota::find_agy_cli;
 use crate::models::EnvironmentProbe;
 
 /// Performs a read-only probe of local Codex and Antigravity Desktop installations.
@@ -16,6 +17,8 @@ pub fn probe_local_environment() -> EnvironmentProbe {
     let codex_app_installed = detect_codex_desktop_installed();
     let codex_cli_version = detect_codex_cli_version();
     let antigravity_app_installed = detect_antigravity_desktop_installed();
+    let agy_cli_path = find_agy_cli().map(|p| p.display().to_string());
+    let agy_cli_installed = agy_cli_path.is_some();
 
     EnvironmentProbe {
         os: std::env::consts::OS.to_owned(),
@@ -29,6 +32,8 @@ pub fn probe_local_environment() -> EnvironmentProbe {
         antigravity_app_installed,
         antigravity_data_exists: antigravity_data_dir.is_dir(),
         antigravity_data_dir: antigravity_data_dir.display().to_string(),
+        agy_cli_installed,
+        agy_cli_path,
     }
 }
 

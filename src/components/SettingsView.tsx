@@ -27,6 +27,7 @@ import type {
   UpdateLanPeerPolicyRequest,
   UpdateProgressEvent,
 } from "../types/domain";
+import { AgyCliSettingsRow } from "./AgyCliInstallCard";
 import { EmptyState } from "./EmptyState";
 import { SegmentedControl } from "./SegmentedControl";
 
@@ -576,15 +577,41 @@ export function SettingsView({
                 <div className="flex items-center gap-2.5 min-w-0">
                   <span className={probe.codexAppInstalled || probe.codexHomeExists ? "dot-live" : "dot-idle"} />
                   <div className="min-w-0">
-                    <div className="text-sm font-medium">Codex</div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-medium">Codex</span>
+                      {probe.codexCliVersion && (
+                        <span
+                          className="font-mono-num text-[11px] px-1.5 py-0.5 rounded"
+                          style={{ background: "var(--pill)", color: "var(--muted)" }}
+                        >
+                          {probe.codexCliVersion}
+                        </span>
+                      )}
+                    </div>
                     <div className="font-mono-num truncate mt-0.5" style={{ color: "var(--muted)" }}>
                       {probe.codexHomeDir}
                     </div>
                   </div>
                 </div>
-                <span className="shrink-0" style={{ color: "var(--muted)" }}>
-                  {probe.codexAppInstalled ? "已安装" : probe.codexHomeExists ? "仅配置目录" : "未检测到"}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span style={{ color: "var(--muted)" }}>
+                    {probe.codexAppInstalled || probe.codexCliVersion
+                      ? "已安装"
+                      : probe.codexHomeExists
+                        ? "仅配置目录"
+                        : "未检测到"}
+                  </span>
+                  {!probe.codexAppInstalled && !probe.codexCliVersion && (
+                    <button
+                      type="button"
+                      className="mg-icon-btn"
+                      title="打开 Codex 官方下载页（查额度无需安装 CLI）"
+                      onClick={() => void api.openExternalUrl("https://openai.com/codex")}
+                    >
+                      <ExternalLink size={12.5} />
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="mg-row px-4 py-3 flex items-center justify-between gap-4">
@@ -597,10 +624,32 @@ export function SettingsView({
                     </div>
                   </div>
                 </div>
-                <span className="shrink-0" style={{ color: "var(--muted)" }}>
-                  {probe.antigravityAppInstalled ? "已安装" : "未检测到"}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span style={{ color: "var(--muted)" }}>
+                    {probe.antigravityAppInstalled ? "已安装" : "未检测到"}
+                  </span>
+                  {!probe.antigravityAppInstalled && (
+                    <button
+                      type="button"
+                      className="mg-icon-btn"
+                      title="打开 Antigravity 官方下载页"
+                      onClick={() => void api.openExternalUrl("https://antigravity.google/download")}
+                    >
+                      <ExternalLink size={12.5} />
+                    </button>
+                  )}
+                </div>
               </div>
+
+              <AgyCliSettingsRow
+                fallbackInstalled={probe.agyCliInstalled}
+                fallbackPath={probe.agyCliPath}
+                onNotify={onNotify}
+                onInstalled={() => {
+                  onRefreshLogs();
+                  onRefreshAll();
+                }}
+              />
             </div>
           </div>
         </div>

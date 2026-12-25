@@ -85,11 +85,20 @@ pub fn find_agy_cli() -> Option<PathBuf> {
     if let Some(ref h) = home {
         #[cfg(target_os = "windows")]
         {
-            candidates.push(h.join(".local").join("bin").join("agy.exe"));
             if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                candidates.push(PathBuf::from(&local_app).join("Programs").join("antigravity").join("agy.exe"));
+                candidates.push(PathBuf::from(&local_app).join("agy").join("bin").join("agy.exe"));
+                candidates.push(
+                    PathBuf::from(&local_app)
+                        .join("Programs")
+                        .join("antigravity")
+                        .join("agy.exe"),
+                );
                 candidates.push(PathBuf::from(&local_app).join("antigravity").join("agy.exe"));
             }
+            if let Some(local_data) = dirs::data_local_dir() {
+                candidates.push(local_data.join("agy").join("bin").join("agy.exe"));
+            }
+            candidates.push(h.join(".local").join("bin").join("agy.exe"));
         }
         #[cfg(not(target_os = "windows"))]
         {

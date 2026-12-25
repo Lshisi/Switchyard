@@ -17,6 +17,7 @@ import type {
   ConfigBackupRecord,
   QuotaGroupSummary,
 } from "../types/domain";
+import { AgyCliInstallBanner } from "./AgyCliInstallCard";
 import { EmptyState } from "./EmptyState";
 
 interface Props {
@@ -25,6 +26,7 @@ interface Props {
   onAccountsChange: (next: AccountSummary[]) => void;
   onBackupsChange: (next: ConfigBackupRecord[]) => void;
   onRefreshLogs: () => void;
+  onRefreshAll?: () => void;
   onOpenNotes: (account: AccountSummary) => void;
   onNotify: (msg: string) => void;
 }
@@ -80,6 +82,7 @@ export function AntigravityView({
   onAccountsChange,
   onBackupsChange,
   onRefreshLogs,
+  onRefreshAll,
   onOpenNotes,
   onNotify,
 }: Props) {
@@ -264,6 +267,14 @@ export function AntigravityView({
           </button>
         </div>
       </div>
+
+      <AgyCliInstallBanner
+        onNotify={onNotify}
+        onInstalled={() => {
+          onRefreshLogs();
+          onRefreshAll?.();
+        }}
+      />
 
       <div
         className={`mg-group ${

@@ -3116,3 +3116,33 @@ pub async fn download_and_install_update(
     }
     Ok(outcome)
 }
+
+#[tauri::command]
+pub async fn get_agy_cli_status(force: Option<bool>) -> crate::adapters::antigravity::cli_install::AgyCliStatus {
+    crate::adapters::antigravity::cli_install::get_status(force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn start_agy_cli_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<crate::adapters::antigravity::cli_install::AgyCliStatus> {
+    let status = crate::adapters::antigravity::cli_install::start_install(app).await?;
+    if let Ok(guard) = lock_state(&state) {
+        let _ = guard.db.append_log(
+            "antigravity",
+            "agy-cli",
+            "start_agy_cli_install",
+            "ok",
+            None,
+        );
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn cancel_agy_cli_install(
+    app: AppHandle,
+) -> crate::adapters::antigravity::cli_install::AgyCliStatus {
+    crate::adapters::antigravity::cli_install::cancel_install(&app).await
+}

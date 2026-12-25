@@ -204,6 +204,33 @@ export interface EnvironmentProbe {
   antigravityAppInstalled: boolean;
   antigravityDataDir: string;
   antigravityDataExists: boolean;
+  agyCliInstalled: boolean;
+  agyCliPath: string | null;
+}
+
+export interface AgyCliStatus {
+  supported: boolean;
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+  defaultInstallPath: string | null;
+  installCommand: string;
+  guideUrl: string;
+  phase:
+    | "idle"
+    | "checking"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "installed"
+    | "cancelled"
+    | "failed"
+    | string;
+  targetVersion: string | null;
+  receivedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  error: string | null;
 }
 
 export interface CodexReloadResult {

@@ -339,6 +339,9 @@ export default function App() {
                   setData((prev) => (prev ? { ...prev, backups } : prev))
                 }
                 onRefreshLogs={refreshLogs}
+                onRefreshAll={() => {
+                  void loadAll(false);
+                }}
                 onOpenNotes={setEditingAccount}
                 onNotify={notify}
               />
