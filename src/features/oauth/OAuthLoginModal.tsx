@@ -3,16 +3,20 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   Copy,
+  ExternalLink,
   EyeOff,
+  KeyRound,
   RefreshCw,
   ShieldCheck,
   X,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import type {
+  AccountSecretNote,
   AccountSummary,
   CodexOAuthFinishedEvent,
   PreparedOAuthFlow,
+  TotpCodeResult,
 } from "../../types/domain";
 
 /** 以官方链接的回调地址为准，官网回调仍需手动输入。 */
@@ -27,6 +31,9 @@ interface Props {
   open: boolean;
   provider: OAuthLoginProvider;
   expectedEmail?: string | null;
+  targetAccount?: AccountSummary | null;
+  clipboardClearSeconds?: number;
+  onOpenNotes?: (account: AccountSummary) => void;
   onClose: () => void;
   onSuccess: (accounts?: AccountSummary[], email?: string | null) => void;
   onNotify: (msg: string) => void;
@@ -37,6 +44,9 @@ export function OAuthLoginModal({
   open,
   provider,
   expectedEmail,
+  targetAccount,
+  clipboardClearSeconds = 30,
+  onOpenNotes,
   onClose,
   onSuccess,
   onNotify,
@@ -54,10 +64,60 @@ export function OAuthLoginModal({
   const [manual, setManual] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [finishedError, setFinishedError] = useState(false);
+  const [secretNote, setSecretNote] = useState<AccountSecretNote | null>(null);
+  const [totpResult, setTotpResult] = useState<TotpCodeResult | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const callbacks = useRef({ onSuccess, onClose });
   callbacks.current = { onSuccess, onClose };
   const flowIdRef = useRef<string | null>(null);
   const completedRef = useRef(false);
+
+  // 为已有账号做官方授权时，在弹窗内直接加载密码与 2FA 便于登录，无需退出授权会话。
+  useEffect(() => {
+    if (!open || !targetAccount) {
+      setSecretNote(null);
+      setTotpResult(null);
+      setCopiedField(null);
+      return;
+    }
+    let active = true;
+    api
+      .getAccountNotes(targetAccount.id)
+      .then((payload) => {
+        if (active) setSecretNote(payload.secretNote);
+      })
+      .catch(() => {
+        if (active) setSecretNote(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, targetAccount]);
+
+  useEffect(() => {
+    const raw = secretNote?.twoFactorSecret?.trim() ?? "";
+    if (!open || !raw) {
+      setTotpResult(null);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      api
+        .computeTotp(raw)
+        .then((res) => {
+          if (!cancelled) setTotpResult(res);
+        })
+        .catch(() => {
+          if (!cancelled) setTotpResult(null);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, secretNote?.twoFactorSecret]);
 
   const cancelActiveFlow = (id: string | null) => {
     if (!id) return;
@@ -183,7 +243,7 @@ export function OAuthLoginModal({
     ? `重新授权 · ${isCodex ? "Codex" : "Antigravity"}`
     : isCodex
       ? "Codex 官方登录"
-      : "Antigravity 官方授权";
+      : "Antigravity 官方登录";
 
   const handleCopyUrl = () => {
     if (!flow) return;
@@ -191,6 +251,53 @@ export function OAuthLoginModal({
     setCopied(true);
     onNotify("已复制登录链接，可粘贴到无痕或独立浏览器窗口打开");
     window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleCopyCredential = async (
+    field: string,
+    value: string | null | undefined,
+    label: string,
+    sensitive = false,
+  ) => {
+    const text = value?.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(field);
+      window.setTimeout(() => {
+        setCopiedField((cur) => (cur === field ? null : cur));
+      }, 1500);
+      onNotify(
+        sensitive && clipboardClearSeconds > 0
+          ? `已复制${label}（${clipboardClearSeconds}s 后自动清空）`
+          : `已复制${label}`,
+      );
+      if (sensitive && clipboardClearSeconds > 0) {
+        window.setTimeout(() => {
+          navigator.clipboard
+            .readText()
+            .then((cur) => {
+              if (cur === text) {
+                return navigator.clipboard.writeText("");
+              }
+              return undefined;
+            })
+            .catch(() => {});
+        }, clipboardClearSeconds * 1000);
+      }
+    } catch {
+      onNotify(`复制${label}失败`);
+    }
+  };
+
+  const handleOpenMail = async () => {
+    const url = secretNote?.mailUrl?.trim();
+    if (!url) return;
+    try {
+      await api.openExternalUrl(url);
+    } catch (err) {
+      onNotify(`打开邮件地址失败: ${String(err)}`);
+    }
   };
 
   const handleOpenIncognito = async () => {
@@ -247,8 +354,8 @@ export function OAuthLoginModal({
         if (e.target === e.currentTarget && !submitting) handleCancelAndClose();
       }}
     >
-      <div className="mg-sheet w-full max-w-[460px] flex flex-col overflow-hidden">
-        <div className="px-5 pt-5 pb-3.5 flex items-start justify-between gap-3">
+      <div className="mg-sheet w-full max-w-[460px] max-h-[88vh] flex flex-col overflow-hidden">
+        <div className="px-5 pt-5 pb-3.5 flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold tracking-tight m-0">
@@ -288,7 +395,7 @@ export function OAuthLoginModal({
         </div>
 
         <div
-          className="px-5 py-4 space-y-3.5 text-xs"
+          className="px-5 py-4 space-y-3.5 text-xs overflow-y-auto"
           style={{ borderTop: "1px solid var(--line-2)" }}
         >
           {preparing ? (
@@ -359,6 +466,190 @@ export function OAuthLoginModal({
                   </button>
                 </div>
               </div>
+
+              {targetAccount && (
+                <div
+                  className="p-3 rounded-xl space-y-2.5"
+                  style={{
+                    background: "var(--card-2)",
+                    border: "1px solid var(--line-2)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="font-medium inline-flex items-center gap-1.5"
+                      style={{ color: "var(--fg-2)" }}
+                    >
+                      <KeyRound size={12} />
+                      登录凭据速取
+                    </span>
+                    {onOpenNotes && (
+                      <button
+                        type="button"
+                        className="text-[11px] hover:underline cursor-pointer"
+                        style={{ color: "var(--muted)" }}
+                        onClick={() => onOpenNotes(targetAccount)}
+                      >
+                        编辑密码 / 2FA
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="mg-pill"
+                      onClick={() =>
+                        void handleCopyCredential(
+                          "email",
+                          targetAccount.email,
+                          "邮箱",
+                        )
+                      }
+                    >
+                      {copiedField === "email" ? (
+                        <Check size={12} />
+                      ) : (
+                        <Copy size={12} />
+                      )}
+                      {copiedField === "email" ? "已复制邮箱" : "复制邮箱"}
+                    </button>
+                    {secretNote?.accountPassword?.trim() && (
+                      <button
+                        type="button"
+                        className="mg-pill"
+                        onClick={() =>
+                          void handleCopyCredential(
+                            "password",
+                            secretNote.accountPassword,
+                            "密码",
+                            true,
+                          )
+                        }
+                      >
+                        {copiedField === "password" ? (
+                          <Check size={12} />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                        {copiedField === "password" ? "已复制密码" : "复制密码"}
+                      </button>
+                    )}
+                    {secretNote?.auxEmail?.trim() && (
+                      <button
+                        type="button"
+                        className="mg-pill"
+                        onClick={() =>
+                          void handleCopyCredential(
+                            "auxEmail",
+                            secretNote.auxEmail,
+                            "辅助邮箱",
+                          )
+                        }
+                      >
+                        {copiedField === "auxEmail" ? (
+                          <Check size={12} />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                        {copiedField === "auxEmail" ? "已复制" : "辅助邮箱"}
+                      </button>
+                    )}
+                    {secretNote?.phoneNumber?.trim() && (
+                      <button
+                        type="button"
+                        className="mg-pill"
+                        onClick={() =>
+                          void handleCopyCredential(
+                            "phone",
+                            secretNote.phoneNumber,
+                            "手机号",
+                            true,
+                          )
+                        }
+                      >
+                        {copiedField === "phone" ? (
+                          <Check size={12} />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                        {copiedField === "phone" ? "已复制" : "手机号"}
+                      </button>
+                    )}
+                    {secretNote?.mailUrl?.trim() && (
+                      <button
+                        type="button"
+                        className="mg-pill"
+                        onClick={() => void handleOpenMail()}
+                      >
+                        <ExternalLink size={12} />
+                        打开邮箱
+                      </button>
+                    )}
+                  </div>
+
+                  {totpResult && (
+                    <div
+                      className="pt-2 space-y-1.5"
+                      style={{ borderTop: "1px solid var(--line-2)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-baseline gap-2">
+                          <span
+                            className="text-[11px]"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            2FA
+                          </span>
+                          <span className="text-base font-semibold font-mono-num tracking-widest">
+                            {totpResult.code.slice(0, 3)}{" "}
+                            {totpResult.code.slice(3)}
+                          </span>
+                          <span
+                            className="font-mono-num text-[11px]"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            {totpResult.remainingSeconds}s
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="mg-pill"
+                          onClick={() =>
+                            void handleCopyCredential(
+                              "totp",
+                              totpResult.code,
+                              ` 2FA 验证码 (${totpResult.code})`,
+                              true,
+                            )
+                          }
+                        >
+                          {copiedField === "totp" ? (
+                            <Check size={12} />
+                          ) : (
+                            <Copy size={12} />
+                          )}
+                          {copiedField === "totp" ? "已复制" : "复制验证码"}
+                        </button>
+                      </div>
+                      <div className="mg-bar-track">
+                        <div
+                          className="mg-bar-fill"
+                          style={{
+                            width: `${(totpResult.remainingSeconds / totpResult.period) * 100}%`,
+                            background:
+                              totpResult.remainingSeconds <= 5
+                                ? "var(--red)"
+                                : totpResult.remainingSeconds <= 10
+                                  ? "var(--amber)"
+                                  : "var(--fg)",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {finishedError ? null : isCodex ? (
                 <div
@@ -488,7 +779,7 @@ export function OAuthLoginModal({
         </div>
 
         <div
-          className="px-5 py-3 flex items-center justify-between gap-2 text-xs"
+          className="px-5 py-3 flex items-center justify-between gap-2 text-xs shrink-0"
           style={{
             borderTop: "1px solid var(--line-2)",
             background: "var(--card-2)",

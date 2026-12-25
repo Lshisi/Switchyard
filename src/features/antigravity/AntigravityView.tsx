@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, LogIn, Plus, UserPlus } from "lucide-react";
+import { Download, LogIn, UserPlus } from "lucide-react";
 import { EmptyState } from "../../components/EmptyState";
 import { api } from "../../lib/api";
 import { maskEmail } from "../../lib/format";
@@ -7,11 +7,11 @@ import type { AccountSummary, ConfigBackupRecord } from "../../types/domain";
 import { OAuthLoginModal } from "../oauth/OAuthLoginModal";
 import { AgyCliInstallBanner } from "./AgyCliInstallBanner";
 import { AntigravityAccountRow } from "./AntigravityAccountRow";
-import { ManualAntigravityAccountModal } from "./ManualAntigravityAccountModal";
 
 interface Props {
   accounts: AccountSummary[];
   masked: boolean;
+  clipboardClearSeconds: number;
   onAccountsChange: (next: AccountSummary[]) => void;
   onBackupsChange: (next: ConfigBackupRecord[]) => void;
   onRefreshLogs: () => void;
@@ -24,6 +24,7 @@ interface Props {
 export function AntigravityView({
   accounts,
   masked,
+  clipboardClearSeconds,
   onAccountsChange,
   onBackupsChange,
   onRefreshLogs,
@@ -31,7 +32,6 @@ export function AntigravityView({
   onOpenNotes,
   onNotify,
 }: Props) {
-  const [showAdd, setShowAdd] = useState(false);
   const [oauthModal, setOauthModal] = useState<{
     open: boolean;
     expectedEmail?: string | null;
@@ -142,7 +142,7 @@ export function AntigravityView({
 
   const handleRefreshQuota = async (acc: AccountSummary) => {
     if (!acc.hasOauthCredential) {
-      onNotify("请先通过「官方授权」或「导入本机」保存登录态后再刷新额度");
+      onNotify("请先通过「官方登录」或「导入本机」保存登录态后再刷新额度");
       return;
     }
     setRefreshingIds((prev) => {
@@ -162,26 +162,6 @@ export function AntigravityView({
         next.delete(acc.id);
         return next;
       });
-    }
-  };
-
-  const handleAddManual = async (payload: {
-    email: string;
-    planType: string;
-    note?: string;
-  }) => {
-    try {
-      const created = await api.createAccount({
-        platform: "antigravity_desktop",
-        email: payload.email,
-        planType: payload.planType,
-        note: payload.note,
-      });
-      onAccountsChange([created, ...accounts]);
-      onNotify(`已添加账号 ${created.email}`);
-    } catch (err) {
-      onNotify(String(err));
-      throw err;
     }
   };
 
@@ -218,7 +198,7 @@ export function AntigravityView({
     <div className="flex-1 flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="section-label">Antigravity 桌面端</span>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             disabled={discovering}
@@ -234,15 +214,7 @@ export function AntigravityView({
             onClick={() => setOauthModal({ open: true, expectedEmail: null })}
           >
             <LogIn size={13} />
-            官方授权
-          </button>
-          <button
-            type="button"
-            className="mg-icon-btn"
-            title="手动登记账号"
-            onClick={() => setShowAdd(true)}
-          >
-            <Plus size={14} />
+            官方登录
           </button>
         </div>
       </div>
@@ -275,7 +247,7 @@ export function AntigravityView({
                   }
                 >
                   <LogIn size={13} />
-                  官方授权
+                  官方登录
                 </button>
                 <button
                   type="button"
@@ -285,14 +257,6 @@ export function AntigravityView({
                 >
                   <Download size={13} />
                   {discovering ? "导入中…" : "导入本机"}
-                </button>
-                <button
-                  type="button"
-                  className="mg-pill px-3.5"
-                  onClick={() => setShowAdd(true)}
-                >
-                  <Plus size={14} />
-                  手动登记
                 </button>
               </>
             }
@@ -321,16 +285,21 @@ export function AntigravityView({
         )}
       </div>
 
-      <ManualAntigravityAccountModal
-        open={showAdd}
-        onClose={() => setShowAdd(false)}
-        onSubmit={handleAddManual}
-      />
-
       <OAuthLoginModal
         open={oauthModal.open}
         provider="antigravity"
         expectedEmail={oauthModal.expectedEmail}
+        targetAccount={
+          oauthModal.expectedEmail
+            ? (agyAccounts.find(
+                (a) =>
+                  a.email.trim().toLowerCase() ===
+                  oauthModal.expectedEmail?.trim().toLowerCase(),
+              ) ?? null)
+            : null
+        }
+        clipboardClearSeconds={clipboardClearSeconds}
+        onOpenNotes={onOpenNotes}
         onClose={() => setOauthModal({ open: false, expectedEmail: null })}
         onSuccess={(nextAccounts, email) => {
           if (nextAccounts) onAccountsChange(nextAccounts);

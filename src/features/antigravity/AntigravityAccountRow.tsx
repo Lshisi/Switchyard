@@ -1,4 +1,4 @@
-import { Check, Clock, KeyRound, LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
+import { Check, Clock, KeyRound, LogOut, RefreshCw, Trash2 } from "lucide-react";
 import { formatResetTime, maskEmail, statusDotColor } from "../../lib/format";
 import type { AccountSummary, QuotaGroupSummary } from "../../types/domain";
 
@@ -143,20 +143,18 @@ export function AntigravityAccountRow({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {acc.hasOauthCredential && (
-            <button
-              type="button"
-              disabled={isRefreshing}
-              className="mg-icon-btn"
-              title={isRefreshing ? "正在刷新额度…" : "刷新额度"}
-              onClick={() => onRefreshQuota(acc)}
-            >
-              <RefreshCw
-                size={13}
-                className={isRefreshing ? "animate-spin" : ""}
-              />
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={isRefreshing || !acc.hasOauthCredential}
+            className="mg-icon-btn"
+            title={isRefreshing ? "正在刷新额度…" : "刷新额度"}
+            onClick={() => onRefreshQuota(acc)}
+          >
+            <RefreshCw
+              size={13}
+              className={isRefreshing ? "animate-spin" : ""}
+            />
+          </button>
           <button
             type="button"
             className="mg-icon-btn"
@@ -199,10 +197,9 @@ export function AntigravityAccountRow({
               )}
               <button
                 type="button"
-                className="mg-pill mg-pill-primary ml-0.5"
+                className="mg-pill ml-0.5"
                 onClick={() => onOAuthAuthorize(acc.email)}
               >
-                <LogIn size={12} />
                 {acc.requiresReauth ? "重新授权" : "官方授权"}
               </button>
             </>

@@ -550,6 +550,7 @@ export default function App() {
               <AntigravityView
                 accounts={data.accounts}
                 masked={masked}
+                clipboardClearSeconds={data.settings.clipboardClearSeconds}
                 onAccountsChange={(accounts) =>
                   setData((prev) => (prev ? { ...prev, accounts } : prev))
                 }
@@ -617,7 +618,7 @@ export default function App() {
         <div
           role="status"
           onClick={() => setToast(null)}
-          className="fixed top-[46px] left-1/2 -translate-x-1/2 z-50 max-w-[86vw] px-3.5 py-2 rounded-xl text-[13px] font-medium flex items-center gap-2 cursor-pointer"
+          className="fixed top-[46px] left-1/2 -translate-x-1/2 z-[70] max-w-[86vw] px-3.5 py-2 rounded-xl text-[13px] font-medium flex items-center gap-2 cursor-pointer"
           style={{
             background: "var(--card)",
             color: "var(--fg)",

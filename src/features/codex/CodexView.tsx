@@ -677,6 +677,17 @@ export function CodexView({
         open={oauthModal.open}
         provider="codex"
         expectedEmail={oauthModal.expectedEmail}
+        targetAccount={
+          oauthModal.expectedEmail
+            ? (codexAccounts.find(
+                (a) =>
+                  a.email.trim().toLowerCase() ===
+                  oauthModal.expectedEmail?.trim().toLowerCase(),
+              ) ?? null)
+            : null
+        }
+        clipboardClearSeconds={settings.clipboardClearSeconds}
+        onOpenNotes={onOpenNotes}
         onClose={() => setOauthModal({ open: false, expectedEmail: null })}
         onSuccess={(_, email) => {
           onReloadAll();

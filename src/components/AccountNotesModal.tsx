@@ -193,7 +193,7 @@ export function AccountNotesModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 mg-backdrop"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 mg-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
