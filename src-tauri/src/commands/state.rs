@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::adapters::antigravity::credential::{
-    default_gemini_dir, detect_active_antigravity_email_silent,
-};
+use crate::adapters::antigravity::credential::resolve_active_antigravity_identity;
 use crate::adapters::antigravity::oauth::PendingAntigravityOAuth;
 use crate::adapters::codex::auth_store::{
     default_codex_home, detect_codex_active_mode, extract_credential_blob, is_token_expiring_soon,
@@ -112,9 +110,7 @@ pub(crate) fn decorate_accounts_with_agy(
 ) -> (Vec<AccountSummary>, String, Option<String>) {
     let codex_home = default_codex_home();
     let mode = detect_codex_active_mode(&codex_home);
-    let agy_active = cached_agy_identity
-        .map(ToOwned::to_owned)
-        .or_else(|| detect_active_antigravity_email_silent(&default_gemini_dir()));
+    let agy_active = resolve_active_antigravity_identity(cached_agy_identity);
 
     for acc in &mut accounts {
         if acc.platform == PlatformKind::AntigravityDesktop {

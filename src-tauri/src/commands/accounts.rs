@@ -33,14 +33,17 @@ use crate::models::{
 };
 
 use super::state::{
-    decorate_accounts, decorate_accounts_with_agy, ensure_fresh_codex_credential, lock_state,
+    decorate_accounts_with_agy, ensure_fresh_codex_credential, lock_state,
     refresh_single_codex_quota, AppState,
 };
 
 #[tauri::command]
 pub fn list_accounts(state: State<'_, AppState>) -> AppResult<Vec<AccountSummary>> {
     let guard = lock_state(&state)?;
-    let (accounts, _, _) = decorate_accounts(guard.db.list_accounts()?);
+    let (accounts, _, _) = decorate_accounts_with_agy(
+        guard.db.list_accounts()?,
+        guard.active_antigravity_identity.as_deref(),
+    );
     Ok(accounts)
 }
 
@@ -172,7 +175,10 @@ pub async fn discover_local_codex_account(
 
     let accounts = {
         let guard = lock_state(&state)?;
-        let (accounts, _, _) = decorate_accounts(guard.db.list_accounts()?);
+        let (accounts, _, _) = decorate_accounts_with_agy(
+            guard.db.list_accounts()?,
+            guard.active_antigravity_identity.as_deref(),
+        );
         accounts
     };
     crate::refresh_tray_menu(&app);
@@ -214,7 +220,10 @@ pub async fn refresh_codex_quota(
 
     let accounts = {
         let guard = lock_state(&state)?;
-        let (accounts, _, _) = decorate_accounts(guard.db.list_accounts()?);
+        let (accounts, _, _) = decorate_accounts_with_agy(
+            guard.db.list_accounts()?,
+            guard.active_antigravity_identity.as_deref(),
+        );
         accounts
     };
     crate::refresh_tray_menu(&app);
@@ -296,7 +305,10 @@ pub async fn switch_codex_official_account(
             &reload.status,
             None,
         );
-        let (accounts, _, _) = decorate_accounts(guard.db.list_accounts()?);
+        let (accounts, _, _) = decorate_accounts_with_agy(
+            guard.db.list_accounts()?,
+            guard.active_antigravity_identity.as_deref(),
+        );
         let backups = guard.db.list_backups(50)?;
         (accounts, backups)
     };
@@ -605,7 +617,10 @@ pub fn save_account_notes(
         None,
     );
 
-    let (accounts, _, _) = decorate_accounts(guard.db.list_accounts()?);
+    let (accounts, _, _) = decorate_accounts_with_agy(
+        guard.db.list_accounts()?,
+        guard.active_antigravity_identity.as_deref(),
+    );
     accounts
         .into_iter()
         .find(|a| a.id == req.account_id)

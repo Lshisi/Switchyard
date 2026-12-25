@@ -18,9 +18,7 @@ use tauri::{
 #[cfg(target_os = "windows")]
 use tauri::LogicalSize;
 
-use crate::adapters::antigravity::credential::{
-    default_gemini_dir, detect_active_antigravity_email_silent,
-};
+use crate::adapters::antigravity::credential::resolve_active_antigravity_identity;
 use crate::adapters::codex::auth_store::{
     default_codex_home, detect_codex_active_mode, CodexActiveMode,
 };
@@ -323,8 +321,7 @@ fn build_tray_tooltip(app: &tauri::AppHandle) -> String {
         }
     }
 
-    let active_agy_cid =
-        cached_agy.or_else(|| detect_active_antigravity_email_silent(&default_gemini_dir()));
+    let active_agy_cid = resolve_active_antigravity_identity(cached_agy.as_deref());
     let active_agy = active_agy_cid
         .as_deref()
         .and_then(|cid| {

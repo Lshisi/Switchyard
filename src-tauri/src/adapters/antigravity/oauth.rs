@@ -496,10 +496,28 @@ pub async fn prepare_antigravity_oauth_session(
     Ok((flow_id, session))
 }
 
-/// 只查询官方统一登录状态，不读取本机凭据内容。
+/// 查询本机官方登录状态（无需重复探测 `--version` 子进程；Windows 侧优先走毫秒级原生凭据读取）。
 pub async fn local_login_email() -> AppResult<Option<String>> {
-    let binary = resolve_unified_agy_binary().await?;
-    read_login_status(build_local_agy_command(&binary)).await
+    #[cfg(target_os = "windows")]
+    {
+        return Ok(
+            crate::adapters::antigravity::credential::detect_active_antigravity_email_silent(
+                &crate::adapters::antigravity::credential::default_gemini_dir(),
+            ),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let binary = tokio::task::spawn_blocking(find_agy_cli)
+            .await
+            .map_err(|_| AppError::InvalidInput("定位官方 agy CLI 失败".to_owned()))?
+            .ok_or_else(|| {
+                AppError::InvalidInput(
+                    "尚未安装官方 agy CLI，请先点击页面上方的「一键安装」后再使用官方登录".to_owned(),
+                )
+            })?;
+        read_login_status(build_local_agy_command(&binary)).await
+    }
 }
 
 /// 区分官方明确未登录和命令执行异常，检查失败不能显示为已登录。

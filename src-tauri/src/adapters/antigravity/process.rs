@@ -381,30 +381,33 @@ fn restart_macos_app_hubs(hubs: &[StoppedAppHub]) {
     }
 }
 
-/// Automatically launches (or relaunches) Antigravity Desktop after switching credentials
-/// so the new account takes effect immediately with zero manual restart required.
+/// Relaunches Antigravity Desktop after switching credentials ONLY if it was already running
+/// (matching Codex Desktop switch behavior: when closed, leave it closed until the user opens it).
 pub fn relaunch_antigravity_desktop_after_switch(
     stopped: &StoppedAntigravityState,
 ) -> CodexReloadResult {
     #[cfg(target_os = "macos")]
     restart_macos_app_hubs(&stopped.stopped_hubs);
 
+    if !stopped.was_running {
+        return CodexReloadResult {
+            status: "app_not_running".to_owned(),
+            needs_manual_restart: false,
+            message: "Antigravity 桌面端未运行，下次打开即生效".to_owned(),
+        };
+    }
+
     let launch_res = launch_antigravity_desktop_with_hint(stopped.exe_path.as_deref());
     match launch_res {
-        Ok(()) if stopped.was_running => CodexReloadResult {
+        Ok(()) => CodexReloadResult {
             status: "restarted".to_owned(),
             needs_manual_restart: false,
             message: "已自动重启 Antigravity 桌面端并生效".to_owned(),
         },
-        Ok(()) => CodexReloadResult {
-            status: "launched".to_owned(),
-            needs_manual_restart: false,
-            message: "已自动启动 Antigravity 桌面端".to_owned(),
-        },
         Err(_) => CodexReloadResult {
             status: "needs_manual_restart".to_owned(),
             needs_manual_restart: true,
-            message: "凭据已切换，未检测到 Antigravity 桌面端，请手动打开客户端".to_owned(),
+            message: "凭据已切换，无法自动重启 Antigravity 桌面端，请手动打开".to_owned(),
         },
     }
 }
@@ -550,5 +553,18 @@ mod tests {
             "--hub".into(),
             "--app_data_dir=other".into(),
         ]));
+    }
+
+    #[test]
+    fn relaunch_after_switch_should_not_launch_when_desktop_was_not_running() {
+        let stopped = StoppedAntigravityState {
+            was_running: false,
+            exe_path: None,
+            #[cfg(target_os = "macos")]
+            stopped_hubs: Vec::new(),
+        };
+        let res = relaunch_antigravity_desktop_after_switch(&stopped);
+        assert_eq!(res.status, "app_not_running");
+        assert!(!res.needs_manual_restart);
     }
 }

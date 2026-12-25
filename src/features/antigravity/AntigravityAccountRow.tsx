@@ -43,7 +43,7 @@ interface Props {
   onOAuthAuthorize: (expectedEmail: string) => void;
 }
 
-/** 本机登录标记仅代表官方统一登录状态，不推断客户端窗口状态。 */
+/** Antigravity 账号行展示，与 Codex 账号行保持一致的活跃态与切换交互。 */
 export function AntigravityAccountRow({
   account: acc,
   masked,
@@ -221,7 +221,7 @@ export function AntigravityAccountRow({
               className={`mg-pill ml-0.5 ${acc.isActive ? "mg-pill-primary" : ""}`}
               onClick={() => onSwitch(acc)}
             >
-              {isSwitching ? "切换中…" : acc.isActive ? "打开桌面端" : "切换"}
+              {isSwitching ? "切换中…" : acc.isActive ? "活跃中" : "切换"}
             </button>
           )}
         </div>

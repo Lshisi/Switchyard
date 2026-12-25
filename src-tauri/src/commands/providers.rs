@@ -22,8 +22,8 @@ use crate::models::{
 };
 
 use super::state::{
-    decorate_accounts, decorate_providers, ensure_fresh_codex_credential, is_codex_gateway_active,
-    lock_state, refresh_gateway_routes, AppState,
+    decorate_accounts, decorate_accounts_with_agy, decorate_providers, ensure_fresh_codex_credential,
+    is_codex_gateway_active, lock_state, refresh_gateway_routes, AppState,
 };
 
 #[tauri::command]
@@ -148,7 +148,10 @@ pub async fn apply_codex_relay_mode(
             &reload.status,
             None,
         );
-        let (accounts, _, active_slug) = decorate_accounts(guard.db.list_accounts()?);
+        let (accounts, _, active_slug) = decorate_accounts_with_agy(
+            guard.db.list_accounts()?,
+            guard.active_antigravity_identity.as_deref(),
+        );
         let providers = decorate_providers(guard.db.list_providers()?, active_slug.as_deref());
         let backups = guard.db.list_backups(50)?;
         (accounts, providers, active_slug, backups)
@@ -223,7 +226,10 @@ pub async fn apply_codex_provider(
             &reload.status,
             None,
         );
-        let (accounts, _, active_slug) = decorate_accounts(guard.db.list_accounts()?);
+        let (accounts, _, active_slug) = decorate_accounts_with_agy(
+            guard.db.list_accounts()?,
+            guard.active_antigravity_identity.as_deref(),
+        );
         let providers = decorate_providers(guard.db.list_providers()?, active_slug.as_deref());
         let backups = guard.db.list_backups(50)?;
         (accounts, providers, active_slug, backups)

@@ -312,6 +312,26 @@ pub fn read_native_credential(gemini_dir: &Path) -> AppResult<Option<(Antigravit
     Ok(None)
 }
 
+/// Resolves the currently active Antigravity Desktop account identity (canonical lowercase email):
+/// - On Windows, always reads Win32 Credential Manager / fallback file live (< 1ms, never prompts)
+///   so external switches or sign-outs reflect immediately without spawning `agy`.
+/// - On macOS / Linux, prefers the cached identity (updated on startup, switch, import, and quiet sync)
+///   and falls back to local files so Keychain never prompts during UI renders.
+pub fn resolve_active_antigravity_identity(cached: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cached;
+        detect_active_antigravity_email_silent(&default_gemini_dir())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cached
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| detect_active_antigravity_email_silent(&default_gemini_dir()))
+    }
+}
+
 /// Silently detects the active Antigravity account email without triggering OS authorization dialogs:
 /// - On Windows, Win32 `CredReadW` never prompts, so we inspect the active Credential Manager slot first.
 /// - On macOS / Linux, only local fallback files are read so startup/background polling never triggers Keychain prompts.
