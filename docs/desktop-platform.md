@@ -21,10 +21,12 @@ Read this before modifying window configuration, titlebar chrome, system tray po
 Both platforms share `index.html?view=tray` (`src/components/TrayPopover.tsx`) with `decorations: false`, `transparent: true`, `skipTaskbar: true`, `visible: false`.
 
 ### macOS (`src-tauri/src/tray/macos.rs`)
-- Promotes the `NSWindow` to a non-activating floating `NSPanel` (`NSWindowStyleMask::NonactivatingPanel`, `NSPopUpMenuWindowLevel`, `CanJoinAllSpaces | FullScreenAuxiliary | IgnoresCycle`) so it floats over full-screen Spaces and secondary displays.
-- Uses native AppKit shadow (`set_shadow(true)`) and native Cocoa screen-point positioning (`setFrame_display`) instead of Tao logical coordinates to avoid mixed-DPI Y-flip bugs.
-- Dismisses via global/local `NSEvent` mouse-down monitors with a 250 ms blur-hide guard against tray-icon click-bounce.
-- `show_main_window_on_active_screen` uses `MoveToActiveSpace` so opening the dashboard brings it to the user's active display/Space.
+- Allocates a genuine `SwitchyardTrayPanel` (`NSPanel` subclass with `NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel`, `canBecomeKeyWindow = true`, `canBecomeMainWindow = false`, unconstrained `constrainFrameRect:toScreen:`, `NSStatusWindowLevel`, and `CanJoinAllSpaces | FullScreenAuxiliary | IgnoresCycle`) and reparents Wry's `contentView` (`WryWebViewParent` + `WKWebView`) into it, leaving a dummy placeholder view on the hidden `TaoWindow` shell.
+  - **Why not `object_setClass` on `TaoWindow`**: Attaching `WKWebView` immediately registers KVO observers on `TaoWindow`, turning its runtime `isa` into `NSKVONotifying_TaoWindow`; swizzling either silently skips (stranding the plain `NSWindow` on Desktop 1 over full-screen Spaces) or corrupts KVO teardown. Reparenting `contentView` lets `WKWebView` migrate KVO observers cleanly via `viewWillMoveToWindow:` / `viewDidMoveToWindow:`.
+- Uses native AppKit shadow (`setHasShadow(true)` + `invalidateShadow()` on resize) and native Cocoa screen-point positioning (`setFrame_display`) instead of Tao logical coordinates to avoid mixed-DPI Y-flip bugs, with half-open screen hit-testing so adjacent multi-monitor borders never bleed across screens.
+- Shows via `orderFrontRegardless()` + `makeKeyWindow()` so `Escape` works immediately while keeping the active (including full-screen) application frontmost without switching Spaces.
+- Dismisses via global/local `NSEvent` mouse-down monitors (with a 250 ms blur-hide guard against tray-icon click-bounce) and `NSWorkspaceActiveSpaceDidChangeNotification` when the user switches Spaces.
+- `show_main_window_on_active_screen` detaches `main` if it is visible on an inactive Space and uses `MoveToActiveSpace` so opening the dashboard brings it to the user's active display/Space.
 
 ### Windows / Linux (`src-tauri/src/tray/desktop.rs` & `mod.rs`)
 - Disables native DWM shadow/border/rounding (`set_shadow(false)`, `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`, `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`) so Windows 10 and Windows 11 render identically without square DWM corner artifacts.

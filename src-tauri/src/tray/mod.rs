@@ -126,7 +126,6 @@ fn configure_tray_popover_window(app: &tauri::AppHandle) {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = win.set_shadow(true);
         macos::configure_popover_window(&win);
     }
 
