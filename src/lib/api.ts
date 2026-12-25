@@ -26,6 +26,7 @@ import type {
   PairedPeerSummary,
   PelicanRunRecord,
   PelicanRunRequest,
+  PreparedOAuthFlow,
   ProviderSummary,
   SaveAccountNotesRequest,
   SaveProviderResult,
@@ -54,9 +55,16 @@ export const api = {
     invoke<void>("delete_account", { accountId }),
   discoverLocalCodexAccount: () =>
     invoke<AccountSummary[]>("discover_local_codex_account"),
-  startCodexOAuthLogin: () =>
-    invoke<AccountSummary[]>("start_codex_oauth_login"),
-  cancelCodexOAuthLogin: () => invoke<void>("cancel_codex_oauth_login"),
+  openUrlInIncognito: (url: string) =>
+    invoke<string>("open_url_in_incognito", { url }),
+  prepareCodexOAuthLogin: (expectedEmail?: string | null) =>
+    invoke<PreparedOAuthFlow>("prepare_codex_oauth_login", {
+      expectedEmail: expectedEmail ?? null,
+    }),
+  submitCodexOAuthCallback: (flowId: string, callbackUrl: string) =>
+    invoke<void>("submit_codex_oauth_callback", { flowId, callbackUrl }),
+  cancelCodexOAuthLogin: (flowId?: string | null) =>
+    invoke<void>("cancel_codex_oauth_login", { flowId: flowId ?? null }),
   refreshCodexQuota: (accountId?: string) =>
     invoke<AccountSummary[]>("refresh_codex_quota", {
       accountId: accountId ?? null,
@@ -67,6 +75,17 @@ export const api = {
 
   discoverLocalAntigravityAccount: () =>
     invoke<AccountSummary[]>("discover_local_antigravity_account"),
+  prepareAntigravityOAuthLogin: (expectedEmail?: string | null) =>
+    invoke<PreparedOAuthFlow>("prepare_antigravity_oauth_login", {
+      expectedEmail: expectedEmail ?? null,
+    }),
+  submitAntigravityOAuthCallback: (flowId: string, callbackInput: string) =>
+    invoke<AccountSummary[]>("submit_antigravity_oauth_callback", {
+      flowId,
+      callbackInput,
+    }),
+  cancelAntigravityOAuthLogin: (flowId?: string | null) =>
+    invoke<void>("cancel_antigravity_oauth_login", { flowId: flowId ?? null }),
   refreshAntigravityQuota: (accountId: string) =>
     invoke<AccountSummary[]>("refresh_antigravity_quota", { accountId }),
   switchAntigravityAccount: (accountId: string, forceIfBusy = false) =>
@@ -233,14 +252,4 @@ export const api = {
   },
 };
 
-export function maskEmail(email: string, masked: boolean): string {
-  if (!masked || !email) return email;
-  const [user, domain] = email.split("@");
-  if (!domain) return "••••••";
-  return `${user.slice(0, 2)}•••@${domain.slice(0, 2)}•••`;
-}
-
-export function maskUrl(url: string, masked: boolean): string {
-  if (!masked || !url) return url;
-  return url.replace(/(https?:\/\/)[^/]+/, "$1••••••");
-}
+export { maskEmail, maskUrl } from "./format";

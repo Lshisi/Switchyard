@@ -10,8 +10,9 @@ use reqwest::Client;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 use url::Url;
+use uuid::Uuid;
 
 use crate::adapters::codex::auth_store::{parse_jwt_claims, CodexCredentialBlob};
 use crate::error::{AppError, AppResult};
@@ -44,43 +45,142 @@ impl AccountRefreshGate {
     }
 }
 
-/// Active OAuth cancellation handle so the user can cancel an in-flight browser login cleanly.
+struct ActiveCodexOAuthEntry {
+    flow_id: String,
+    expected_state: String,
+    cancel_tx: watch::Sender<bool>,
+    manual_tx: Option<oneshot::Sender<String>>,
+}
+
+/// Active OAuth cancellation + manual callback submission handle for Codex PKCE login.
 #[derive(Default)]
 pub struct PendingOAuthLogin {
-    cancel_tx: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    active: std::sync::Mutex<Option<ActiveCodexOAuthEntry>>,
 }
 
 impl PendingOAuthLogin {
-    pub fn register(&self) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
-        let mut guard = match self.cancel_tx.lock() {
+    pub fn register(
+        &self,
+        flow_id: String,
+        expected_state: String,
+    ) -> (watch::Receiver<bool>, oneshot::Receiver<String>) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (manual_tx, manual_rx) = oneshot::channel();
+        let mut guard = match self.active.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(prev) = guard.take() {
-            let _ = prev.send(true);
+            let _ = prev.cancel_tx.send(true);
         }
-        *guard = Some(tx);
-        rx
+        *guard = Some(ActiveCodexOAuthEntry {
+            flow_id,
+            expected_state,
+            cancel_tx,
+            manual_tx: Some(manual_tx),
+        });
+        (cancel_rx, manual_rx)
     }
 
-    pub fn cancel(&self) {
-        let mut guard = match self.cancel_tx.lock() {
+    pub fn submit_manual_callback(&self, flow_id: &str, raw_input: &str) -> AppResult<()> {
+        let mut guard = match self.active.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(true);
-        }
+        let Some(entry) = guard.as_mut().filter(|e| e.flow_id == flow_id) else {
+            return Err(AppError::InvalidInput(
+                "当前 Codex 登录会话已过期或已取消，请重新发起登录".to_owned(),
+            ));
+        };
+        let code = parse_codex_callback_code(raw_input, &entry.expected_state)?;
+        let tx = entry.manual_tx.take().ok_or_else(|| {
+            AppError::InvalidInput("回调授权码已提交，请稍候".to_owned())
+        })?;
+        tx.send(code)
+            .map_err(|_| AppError::InvalidInput("登录监听已关闭，请重新发起登录".to_owned()))?;
+        Ok(())
     }
 
-    pub fn clear(&self) {
-        let mut guard = match self.cancel_tx.lock() {
+    pub fn cancel(&self, flow_id: Option<&str>) {
+        let mut guard = match self.active.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = None;
+        let should_remove = match (&*guard, flow_id) {
+            (Some(entry), Some(id)) => entry.flow_id == id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_remove {
+            if let Some(entry) = guard.take() {
+                let _ = entry.cancel_tx.send(true);
+            }
+        }
     }
+
+    pub fn clear_if_matching(&self, flow_id: &str) {
+        let mut guard = match self.active.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.as_ref().is_some_and(|e| e.flow_id == flow_id) {
+            *guard = None;
+        }
+    }
+}
+
+pub struct PreparedCodexPkceSession {
+    pub flow_id: String,
+    pub auth_url: String,
+    pub state_token: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub listener: TcpListener,
+}
+
+/// Parses a manually pasted Codex callback URL (`http://localhost:1455/auth/callback?code=...&state=...`)
+/// or query string and strictly validates the PKCE `state` parameter.
+pub fn parse_codex_callback_code(raw_input: &str, expected_state: &str) -> AppResult<String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AppError::InvalidInput(
+            "请粘贴完整的回调链接（http://localhost:1455/auth/callback?...）".to_owned(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .or_else(|_| {
+            if trimmed.starts_with("/auth/callback") {
+                Url::parse(&format!("http://localhost{trimmed}"))
+            } else if trimmed.contains("code=") {
+                Url::parse(&format!(
+                    "http://localhost/auth/callback?{}",
+                    trimmed.trim_start_matches('?')
+                ))
+            } else {
+                Err(url::ParseError::RelativeUrlWithoutBase)
+            }
+        })
+        .map_err(|_| {
+            AppError::InvalidInput(
+                "无法识别回调链接，请完整复制浏览器地址栏中的 http://localhost:1455/auth/callback?... 地址".to_owned(),
+            )
+        })?;
+
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    if let Some(err) = params.get("error") {
+        return Err(AppError::InvalidInput(format!("官方授权被拒绝: {err}")));
+    }
+    let state_ok = params.get("state").is_some_and(|s| s == expected_state);
+    if !state_ok {
+        return Err(AppError::InvalidInput(
+            "回调链接中的 state 校验不匹配，请确认复制的是本次登录产生的链接".to_owned(),
+        ));
+    }
+    params
+        .get("code")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::InvalidInput("回调链接中缺少授权码 code 参数".to_owned()))
 }
 
 const FALLBACK_CODEX_CLI_VERSION: &str = "0.180.0";
@@ -246,15 +346,9 @@ pub async fn refresh_codex_tokens(
     })
 }
 
-/// Starts a local loopback PKCE OAuth login flow, opens `on_auth_url` in the system browser,
-/// awaits the authorization code on 127.0.0.1:1455 (or 1457), and exchanges it for tokens.
-pub async fn run_pkce_oauth_login<F>(
-    mut cancel_rx: watch::Receiver<bool>,
-    on_auth_url: F,
-) -> AppResult<CodexCredentialBlob>
-where
-    F: FnOnce(&str) -> AppResult<()>,
-{
+/// Binds the local loopback listener and builds the PKCE OAuth authorization URL
+/// WITHOUT automatically launching any browser.
+pub async fn prepare_pkce_oauth_login() -> AppResult<PreparedCodexPkceSession> {
     let (listener, port) = bind_callback_listener().await?;
     let redirect_uri = format!("http://localhost:{port}/auth/callback");
 
@@ -277,10 +371,31 @@ where
         .append_pair("originator", CODEX_ORIGINATOR)
         .append_pair("state", &state_token);
 
-    on_auth_url(auth_url.as_str())?;
+    Ok(PreparedCodexPkceSession {
+        flow_id: Uuid::new_v4().to_string(),
+        auth_url: auth_url.to_string(),
+        state_token,
+        code_verifier,
+        redirect_uri,
+        listener,
+    })
+}
 
-    let code = await_oauth_callback(&listener, &state_token, &mut cancel_rx).await?;
-    exchange_authorization_code(&code, &code_verifier, &redirect_uri).await
+/// Awaits either an automatic localhost callback OR a manually pasted callback code,
+/// then exchanges the PKCE authorization code for OpenAI Codex tokens.
+pub async fn complete_pkce_oauth_login(
+    session: PreparedCodexPkceSession,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut manual_rx: oneshot::Receiver<String>,
+) -> AppResult<CodexCredentialBlob> {
+    let code = await_oauth_callback(
+        &session.listener,
+        &session.state_token,
+        &mut cancel_rx,
+        &mut manual_rx,
+    )
+    .await?;
+    exchange_authorization_code(&code, &session.code_verifier, &session.redirect_uri).await
 }
 
 async fn bind_callback_listener() -> AppResult<(TcpListener, u16)> {
@@ -298,6 +413,7 @@ async fn await_oauth_callback(
     listener: &TcpListener,
     expected_state: &str,
     cancel_rx: &mut watch::Receiver<bool>,
+    manual_rx: &mut oneshot::Receiver<String>,
 ) -> AppResult<String> {
     let deadline = tokio::time::sleep(OAUTH_LOGIN_TIMEOUT);
     tokio::pin!(deadline);
@@ -310,6 +426,11 @@ async fn await_oauth_callback(
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
                     return Err(AppError::InvalidInput("已取消登录授权".to_owned()));
+                }
+            }
+            manual = &mut *manual_rx => {
+                if let Ok(code) = manual {
+                    return Ok(code);
                 }
             }
             accepted = listener.accept() => {
@@ -472,4 +593,31 @@ fn extract_oauth_error_code(body: &str) -> Option<String> {
         })
         .or_else(|| val.get("code").and_then(serde_json::Value::as_str))
         .map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_codex_callback_code_should_validate_state_and_extract_code() {
+        let ok = parse_codex_callback_code(
+            "http://localhost:1455/auth/callback?code=abc123&state=st_ok",
+            "st_ok",
+        )
+        .unwrap();
+        assert_eq!(ok, "abc123");
+
+        assert!(parse_codex_callback_code(
+            "http://localhost:1455/auth/callback?code=abc123&state=wrong",
+            "st_ok",
+        )
+        .is_err());
+
+        assert!(parse_codex_callback_code(
+            "http://localhost:1455/auth/callback?error=access_denied&state=st_ok",
+            "st_ok",
+        )
+        .is_err());
+    }
 }

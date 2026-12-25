@@ -241,7 +241,7 @@ pub fn parse_agy_version(raw: &str) -> Option<(String, (u32, u32, u32))> {
     None
 }
 
-async fn probe_binary_version(binary: &Path) -> Result<(String, (u32, u32, u32)), String> {
+pub(crate) async fn probe_binary_version(binary: &Path) -> Result<(String, (u32, u32, u32)), String> {
     let bin = binary.to_path_buf();
     let temp_home = tokio::task::spawn_blocking(|| {
         tempfile::Builder::new()

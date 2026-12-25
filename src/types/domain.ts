@@ -500,6 +500,19 @@ export interface UpdateInstallOutcome {
   filePath: string;
 }
 
+export interface PreparedOAuthFlow {
+  flowId: string;
+  authUrl: string;
+  expectedEmail: string | null;
+}
+
+export interface CodexOAuthFinishedEvent {
+  flowId: string;
+  ok: boolean;
+  email: string | null;
+  error: string | null;
+}
+
 export interface BootstrapPayload {
   probe: EnvironmentProbe;
   vault: VaultStatus;

@@ -9,10 +9,10 @@ import type {
   UpdateCheckResult,
 } from "./types/domain";
 import { SegmentedControl } from "./components/SegmentedControl";
-import { CodexView } from "./components/CodexView";
-import { AntigravityView } from "./components/AntigravityView";
+import { CodexView } from "./features/codex/CodexView";
+import { AntigravityView } from "./features/antigravity/AntigravityView";
 import { UsageView } from "./components/UsageView";
-import { SettingsView } from "./components/SettingsView";
+import { SettingsView } from "./features/settings/SettingsView";
 import { AccountNotesModal } from "./components/AccountNotesModal";
 
 type MainView = "codex" | "antigravity" | "usage" | "settings";
