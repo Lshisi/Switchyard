@@ -1,6 +1,6 @@
 [package]
 name = "switchyard"
-version = "0.1.4"
+version = "0.1.5"
 description = "Cross-platform AI coding account and model workbench (Codex & Antigravity Desktop)"
 authors = ["Switchyard"]
 edition = "2021"
