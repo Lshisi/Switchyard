@@ -22,8 +22,116 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    name: Check Cache Warmup Needed
+    runs-on: ubuntu-latest
+    outputs:
+      should_warm: ${{ steps.decide.outputs.should_warm }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Decide whether dependency cache warmup is needed
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual dispatch -> warming cache."
+            echo "should_warm=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          tags = subprocess.check_output(["git", "tag", "--points-at", "HEAD"], text=True).splitlines()
+          release_tags = [t for t in tags if t.startswith("v")]
+          if release_tags:
+              print(f"HEAD already carries release tag(s) {release_tags}; skipping cache warmup.")
+              sys.exit(10)
+
+          before = os.environ.get("BEFORE_SHA", "")
+          has_before = bool(before) and set(before) != {"0"} and subprocess.call(
+              ["git", "cat-file", "-e", f"{before}^{{commit}}"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          ) == 0
+          if not has_before:
+              if subprocess.call(
+                  ["git", "rev-parse", "--verify", "HEAD~1"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ) == 0:
+                  before = "HEAD~1"
+              else:
+                  print("No parent commit found -> warming cache.")
+                  sys.exit(0)
+
+          always_warm = {
+              "pnpm-lock.yaml",
+              ".github/workflows/ci-cache.yml",
+              ".github/workflows/release.yml",
+          }
+          version_only = {
+              "package.json": re.compile(r'^\s*"version"\s*:\s*"[^"]+",?\s*$'),
+              "src-tauri/Cargo.toml": re.compile(r'^\s*version\s*=\s*"[^"]+"\s*$'),
+              "src-tauri/Cargo.lock": re.compile(r'^\s*version\s*=\s*"[^"]+"\s*$'),
+          }
+
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", before, "HEAD"],
+              text=True,
+          ).splitlines()
+
+          for path in changed:
+              if path in always_warm:
+                  print(f"Dependency/workflow file changed ({path}) -> warming cache.")
+                  sys.exit(0)
+              if path in version_only:
+                  diff = subprocess.check_output(
+                      ["git", "diff", "-U0", before, "HEAD", "--", path],
+                      text=True,
+                  )
+                  pat = version_only[path]
+                  changed_lines = [
+                      line[1:]
+                      for line in diff.splitlines()
+                      if (line.startswith("+") or line.startswith("-"))
+                      and not (line.startswith("+++") or line.startswith("---"))
+                  ]
+                  if any(not pat.match(line) for line in changed_lines):
+                      print(f"Non-version change detected in {path} -> warming cache.")
+                      sys.exit(0)
+                  if path == "src-tauri/Cargo.lock" and len(changed_lines) > 2:
+                      print(f"Multiple version changes detected in {path} -> warming cache.")
+                      sys.exit(0)
+
+          print("Only package version metadata changed -> skipping cache warmup.")
+          sys.exit(10)
+          PY
+          code=$?
+          set -e
+
+          if [ "$code" -eq 0 ]; then
+            echo "should_warm=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -eq 10 ]; then
+            echo "should_warm=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$code"
+          fi
+
   warm-cache:
     name: Warm Cache (${{ matrix.label }})
+    needs: check
+    if: needs.check.outputs.should_warm == 'true'
     strategy:
       fail-fast: false
       matrix:

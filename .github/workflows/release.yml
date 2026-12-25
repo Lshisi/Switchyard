@@ -19,60 +19,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test (${{ matrix.label }})
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - label: macOS
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - label: Windows
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Speed up Windows I/O (exclude workspace from Defender)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
-          } catch {}
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Restore Rust release dependency cache from main
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-          shared-key: "release-${{ matrix.target }}"
-          save-if: "false"
-
-      - name: Install frontend dependencies & build dist
-        run: pnpm install --frozen-lockfile && pnpm build
-
-      - name: Run Rust unit tests (reusing release dependency cache)
-        run: cargo test --manifest-path src-tauri/Cargo.toml --release --target ${{ matrix.target }}
-
   build-macos:
     name: Build macOS (${{ matrix.arch_label }})
     strategy:
@@ -111,8 +57,12 @@ jobs:
           shared-key: "release-${{ matrix.target }}"
           save-if: "false"
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install frontend dependencies & build dist
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Run Rust unit tests (macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release --target ${{ matrix.target }}
 
       - name: Configure optional Apple signing environment
         shell: bash
@@ -200,8 +150,11 @@ jobs:
           shared-key: "release-x86_64-pc-windows-msvc"
           save-if: "false"
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install frontend dependencies & build dist
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Run Rust unit tests (Windows)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
 
       - name: Build Windows x64 bundles (NSIS + MSI)
         run: pnpm tauri build --target x86_64-pc-windows-msvc
@@ -222,7 +175,7 @@ jobs:
           path: release-assets/*
 
   publish:
-    needs: [test, build-macos, build-windows]
+    needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
