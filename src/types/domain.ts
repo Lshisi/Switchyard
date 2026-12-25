@@ -314,11 +314,18 @@ export interface ImportCommitResult {
   unreadable: number;
 }
 
+export interface LanAddressCandidate {
+  address: string;
+  interfaceName: string;
+  isVirtual: boolean;
+}
+
 export interface LanSyncStatus {
   running: boolean;
   deviceId: string;
   deviceName: string;
   localAddress: string;
+  candidateAddresses: LanAddressCandidate[];
   port: number;
   activePairingCode: string | null;
   pairingExpiresAt: string | null;

@@ -13,8 +13,10 @@ use tauri::{Emitter, Manager};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    LogicalPosition, LogicalSize, PhysicalPosition, Rect, WindowEvent,
+    PhysicalPosition, Rect, WindowEvent,
 };
+#[cfg(all(desktop, not(target_os = "macos")))]
+use tauri::LogicalSize;
 
 use crate::adapters::antigravity::credential::{
     default_gemini_dir, detect_active_antigravity_email_file_only,
@@ -40,8 +42,19 @@ const MAIN_TRAY_ID: &str = "main_tray";
 #[cfg(desktop)]
 pub const TRAY_POPOVER_LABEL: &str = "tray_popover";
 
-#[cfg(desktop)]
+#[cfg(target_os = "macos")]
 pub const TRAY_POPOVER_WIDTH: f64 = 260.0;
+#[cfg(not(target_os = "macos"))]
+pub const TRAY_POPOVER_WIDTH: f64 = 280.0;
+
+#[cfg(target_os = "macos")]
+const TRAY_POPOVER_MIN_HEIGHT: f64 = 150.0;
+#[cfg(target_os = "macos")]
+const TRAY_POPOVER_MAX_HEIGHT: f64 = 360.0;
+#[cfg(not(target_os = "macos"))]
+const TRAY_POPOVER_MIN_HEIGHT: f64 = 170.0;
+#[cfg(not(target_os = "macos"))]
+const TRAY_POPOVER_MAX_HEIGHT: f64 = 380.0;
 
 #[cfg(desktop)]
 static TRAY_REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -160,7 +173,7 @@ pub fn run() {
                     if label == TRAY_POPOVER_LABEL && window.is_visible().unwrap_or(false) =>
                 {
                     LAST_POPOVER_BLUR_HIDE_MS.store(now_unix_millis(), Ordering::SeqCst);
-                    let _ = window.hide();
+                    hide_tray_popover_window(window.app_handle());
                 }
                 _ => {}
             }
@@ -271,6 +284,9 @@ pub fn show_main_window(app: &tauri::AppHandle) {
 
 #[cfg(desktop)]
 pub fn hide_tray_popover_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    macos_tray::remove_dismiss_monitors(app);
+
     if let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) {
         let _ = win.hide();
     }
@@ -278,20 +294,396 @@ pub fn hide_tray_popover_window(app: &tauri::AppHandle) {
 
 #[cfg(desktop)]
 pub fn resize_tray_popover_window(app: &tauri::AppHandle, height: f64) {
-    if let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) {
-        let clamped_h = height.clamp(150.0, 360.0);
-        let _ = win.set_size(LogicalSize::new(TRAY_POPOVER_WIDTH, clamped_h));
+    let clamped_h = height.clamp(TRAY_POPOVER_MIN_HEIGHT, TRAY_POPOVER_MAX_HEIGHT);
+    #[cfg(target_os = "macos")]
+    {
+        macos_tray::resize_popover_anchored_top(app, TRAY_POPOVER_WIDTH, clamped_h);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) {
+            let _ = win.set_size(LogicalSize::new(TRAY_POPOVER_WIDTH, clamped_h));
+        }
     }
 }
 
 #[cfg(desktop)]
+fn configure_tray_popover_window(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) else {
+        return;
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.set_shadow(true);
+        let _ = win.set_visible_on_all_workspaces(true);
+        macos_tray::configure_popover_window(&win);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.set_shadow(false);
+        let _ = win.set_size(LogicalSize::new(TRAY_POPOVER_WIDTH, 260.0));
+        if let Ok(hwnd) = win.hwnd() {
+            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+            const DWMWA_WINDOW_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
+            const DWMWCP_DONOTROUND: u32 = 1;
+            const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
+            const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+            // SAFETY: `hwnd` is a valid top-level Win32 window handle; DWM safely returns an
+            // error on Windows 10 where these Windows 11 attributes are unsupported.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    std::ptr::from_ref(&DWMWA_COLOR_NONE).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    std::ptr::from_ref(&DWMWCP_DONOTROUND).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn spawn_tray_open_stale_refresh(app: &tauri::AppHandle) {
+    // Magpie-aligned on-open stale check: silently refresh active Codex & Gemini quotas if > 60s old
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        auto_refresh_stale_quotas(
+            &handle,
+            AutoRefreshScope::ActiveOnly {
+                max_age_secs: AUTO_REFRESH_INTERACTIVE_STALE_SECS,
+            },
+        )
+        .await;
+    });
+}
+
+#[cfg(target_os = "macos")]
+mod macos_tray {
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+    use std::sync::atomic::Ordering;
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSEvent, NSEventMask, NSPopUpMenuWindowLevel, NSScreen, NSWindow,
+        NSWindowCollectionBehavior,
+    };
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+    use tauri::{Emitter, LogicalPosition, Manager, PhysicalPosition, Rect};
+
+    use super::{
+        hide_tray_popover_window, now_unix_millis, show_main_window, spawn_tray_open_stale_refresh,
+        LAST_POPOVER_BLUR_HIDE_MS, TRAY_POPOVER_LABEL, TRAY_POPOVER_WIDTH,
+    };
+
+    struct DismissMonitors {
+        global: Option<Retained<AnyObject>>,
+        local: Option<Retained<AnyObject>>,
+    }
+
+    thread_local! {
+        static DISMISS_MONITORS: RefCell<Option<DismissMonitors>> = const { RefCell::new(None) };
+    }
+
+    fn point_in_rect(pt: NSPoint, rect: NSRect, pad: f64) -> bool {
+        pt.x >= rect.origin.x - pad
+            && pt.x <= rect.origin.x + rect.size.width + pad
+            && pt.y >= rect.origin.y - pad
+            && pt.y <= rect.origin.y + rect.size.height + pad
+    }
+
+    pub fn configure_popover_window(win: &tauri::WebviewWindow) {
+        let Ok(raw) = win.ns_window() else { return };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: `raw` is a valid `NSWindow` pointer owned by Tauri on the main thread.
+        let ns_win: &NSWindow = unsafe { &*raw.cast::<NSWindow>() };
+        ns_win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        ns_win.setLevel(NSPopUpMenuWindowLevel);
+        ns_win.setHidesOnDeactivate(false);
+    }
+
+    pub fn resize_popover_anchored_top(app: &tauri::AppHandle, width: f64, height: f64) {
+        let handle = app.clone();
+        let apply = move || {
+            let Some(win) = handle.get_webview_window(TRAY_POPOVER_LABEL) else {
+                return;
+            };
+            let Ok(raw) = win.ns_window() else { return };
+            if raw.is_null() {
+                return;
+            }
+            // SAFETY: Called on main thread with Tauri's valid `NSWindow` handle.
+            let ns_win: &NSWindow = unsafe { &*raw.cast::<NSWindow>() };
+            let cur = ns_win.frame();
+            let top = cur.origin.y + cur.size.height;
+            let next = NSRect::new(
+                NSPoint::new(cur.origin.x, top - height),
+                NSSize::new(width, height),
+            );
+            ns_win.setFrame_display(next, true);
+        };
+
+        if MainThreadMarker::new().is_some() {
+            apply();
+        } else {
+            let _ = app.run_on_main_thread(apply);
+        }
+    }
+
+    fn remove_monitors_on_main() {
+        DISMISS_MONITORS.with(|slot| {
+            if let Some(monitors) = slot.borrow_mut().take() {
+                // SAFETY: Monitor objects were created by `NSEvent::add*MonitorForEventsMatchingMask_handler`.
+                unsafe {
+                    if let Some(m) = monitors.global {
+                        NSEvent::removeMonitor(&m);
+                    }
+                    if let Some(m) = monitors.local {
+                        NSEvent::removeMonitor(&m);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn remove_dismiss_monitors(app: &tauri::AppHandle) {
+        if MainThreadMarker::new().is_some() {
+            remove_monitors_on_main();
+        } else {
+            let _ = app.run_on_main_thread(remove_monitors_on_main);
+        }
+    }
+
+    fn install_dismiss_monitors(
+        app: &tauri::AppHandle,
+        tray_cocoa_rect: NSRect,
+        screen_cocoa_frame: NSRect,
+    ) {
+        remove_monitors_on_main();
+
+        let mask = NSEventMask::LeftMouseDown
+            | NSEventMask::RightMouseDown
+            | NSEventMask::OtherMouseDown;
+
+        let app_global = app.clone();
+        let global_block = RcBlock::new(move |_event: NonNull<NSEvent>| {
+            let mouse = NSEvent::mouseLocation();
+            if point_in_rect(mouse, tray_cocoa_rect, 6.0) {
+                return;
+            }
+            if let Some(win) = app_global.get_webview_window(TRAY_POPOVER_LABEL) {
+                if let Ok(raw) = win.ns_window() {
+                    if !raw.is_null() {
+                        // SAFETY: Main thread callback with valid `NSWindow`.
+                        let ns_win: &NSWindow = unsafe { &*raw.cast::<NSWindow>() };
+                        if point_in_rect(mouse, ns_win.frame(), 0.0) {
+                            return;
+                        }
+                    }
+                }
+            }
+            // Only record blur-debounce when the click is on the same display, so clicking the
+            // tray icon on another display immediately opens the popover there.
+            if point_in_rect(mouse, screen_cocoa_frame, 2.0) {
+                LAST_POPOVER_BLUR_HIDE_MS.store(now_unix_millis(), Ordering::SeqCst);
+            }
+            hide_tray_popover_window(&app_global);
+        });
+        let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block);
+
+        let app_local = app.clone();
+        let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            let mouse = NSEvent::mouseLocation();
+            if point_in_rect(mouse, tray_cocoa_rect, 6.0) {
+                return event.as_ptr();
+            }
+            let inside_popover = app_local
+                .get_webview_window(TRAY_POPOVER_LABEL)
+                .and_then(|win| win.ns_window().ok())
+                .filter(|raw| !raw.is_null())
+                .is_some_and(|raw| {
+                    // SAFETY: Main thread callback with valid `NSWindow`.
+                    let ns_win: &NSWindow = unsafe { &*raw.cast::<NSWindow>() };
+                    point_in_rect(mouse, ns_win.frame(), 0.0)
+                });
+            if !inside_popover {
+                if point_in_rect(mouse, screen_cocoa_frame, 2.0) {
+                    LAST_POPOVER_BLUR_HIDE_MS.store(now_unix_millis(), Ordering::SeqCst);
+                }
+                hide_tray_popover_window(&app_local);
+            }
+            event.as_ptr()
+        });
+        // SAFETY: `local_block` always returns the original valid `NSEvent` pointer unchanged.
+        let local =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block) };
+
+        DISMISS_MONITORS.with(|slot| {
+            *slot.borrow_mut() = Some(DismissMonitors { global, local });
+        });
+    }
+
+    pub fn toggle_tray_popover(
+        app: &tauri::AppHandle,
+        rect: Rect,
+        _click_pos: PhysicalPosition<f64>,
+    ) {
+        let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) else {
+            show_main_window(app);
+            return;
+        };
+
+        let elapsed_since_blur =
+            now_unix_millis().saturating_sub(LAST_POPOVER_BLUR_HIDE_MS.load(Ordering::SeqCst));
+        if elapsed_since_blur < 250 {
+            return;
+        }
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                toggle_tray_popover(&app_clone, rect, _click_pos);
+            });
+            return;
+        };
+
+        let mouse_cocoa = NSEvent::mouseLocation();
+        let screens = NSScreen::screens(mtm);
+        let primary_h = screens
+            .firstObject()
+            .map(|s| s.frame().size.height)
+            .unwrap_or(900.0);
+
+        let clicked_screen = screens
+            .iter()
+            .find(|s| point_in_rect(mouse_cocoa, s.frame(), 2.0))
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .or_else(|| screens.firstObject());
+
+        let (scr_frame, vis_frame, screen_scale) = clicked_screen
+            .as_ref()
+            .map(|s| (s.frame(), s.visibleFrame(), s.backingScaleFactor()))
+            .unwrap_or((
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 875.0)),
+                2.0,
+            ));
+
+        let Ok(raw) = win.ns_window() else { return };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: `raw` is Tauri's valid `NSWindow` pointer on the main thread.
+        let ns_win: &NSWindow = unsafe { &*raw.cast::<NSWindow>() };
+
+        // If already visible on the SAME screen, clicking the tray icon toggles it closed;
+        // if visible on a DIFFERENT screen, relocate it cleanly to the newly clicked screen.
+        if ns_win.isVisible() {
+            let cur = ns_win.frame();
+            let center = NSPoint::new(
+                cur.origin.x + cur.size.width / 2.0,
+                cur.origin.y + cur.size.height / 2.0,
+            );
+            if point_in_rect(center, scr_frame, 2.0) {
+                hide_tray_popover_window(app);
+                return;
+            }
+        }
+
+        // Convert Cocoa bottom-left screen frames into top-left logical coordinates.
+        let scr_x = scr_frame.origin.x;
+        let scr_y = primary_h - (scr_frame.origin.y + scr_frame.size.height);
+        let scr_w = scr_frame.size.width;
+        let scr_h = scr_frame.size.height;
+
+        let vis_x = vis_frame.origin.x;
+        let vis_y = primary_h - (vis_frame.origin.y + vis_frame.size.height);
+        let vis_w = vis_frame.size.width;
+        let vis_h = vis_frame.size.height;
+
+        let raw_icon_pos = rect.position.to_logical::<f64>(screen_scale);
+        let raw_icon_size = rect.size.to_logical::<f64>(screen_scale);
+        let icon_on_clicked_screen = raw_icon_size.width > 0.0
+            && raw_icon_size.height > 0.0
+            && raw_icon_pos.x >= scr_x - 32.0
+            && raw_icon_pos.x <= scr_x + scr_w + 32.0
+            && raw_icon_pos.y >= scr_y - 32.0
+            && raw_icon_pos.y <= scr_y + scr_h + 32.0;
+
+        let (icon_x, icon_y, icon_w, icon_h) = if icon_on_clicked_screen {
+            (
+                raw_icon_pos.x,
+                raw_icon_pos.y,
+                raw_icon_size.width,
+                raw_icon_size.height,
+            )
+        } else {
+            let mouse_top_y = primary_h - mouse_cocoa.y;
+            let bar_h = (vis_y - scr_y).clamp(24.0, 44.0);
+            (
+                mouse_cocoa.x - 12.0,
+                mouse_top_y.clamp(scr_y, scr_y + bar_h) - 12.0,
+                24.0,
+                24.0,
+            )
+        };
+
+        let cur_frame = ns_win.frame();
+        let pop_w = cur_frame.size.width.max(TRAY_POPOVER_WIDTH);
+        let pop_h = cur_frame.size.height.max(150.0);
+
+        let desired_x = icon_x + (icon_w / 2.0) - (pop_w / 2.0);
+        let max_x = (vis_x + vis_w - pop_w - 8.0).max(vis_x + 8.0);
+        let x = desired_x.clamp(vis_x + 8.0, max_x);
+
+        let min_y = vis_y.max(scr_y + 24.0) + 4.0;
+        let raw_y = (icon_y + icon_h + 6.0).max(min_y);
+        let max_y = (vis_y + vis_h - pop_h - 8.0).max(min_y);
+        let y = raw_y.min(max_y);
+
+        // Re-assert all-spaces + fullscreen-auxiliary behavior & popup window level before ordering
+        // front, and use `orderFrontRegardless` (not `set_focus` / `activateIgnoringOtherApps`)
+        // so macOS never switches away from a full-screen app or secondary Space.
+        configure_popover_window(&win);
+        let _ = win.set_position(LogicalPosition::new(x, y));
+        ns_win.orderFrontRegardless();
+
+        let tray_cocoa_rect = NSRect::new(
+            NSPoint::new(icon_x, primary_h - (icon_y + icon_h)),
+            NSSize::new(icon_w, icon_h),
+        );
+        install_dismiss_monitors(app, tray_cocoa_rect, scr_frame);
+
+        let _ = app.emit("switchyard://tray-opened", ());
+        spawn_tray_open_stale_refresh(app);
+    }
+}
+
+#[cfg(all(desktop, not(target_os = "macos")))]
 fn toggle_tray_popover(app: &tauri::AppHandle, rect: Rect, click_pos: PhysicalPosition<f64>) {
     let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) else {
         show_main_window(app);
         return;
     };
 
-    // Guard against macOS blur-then-click race when clicking tray icon while popover is open
+    // Guard against blur-then-click race when clicking tray icon while popover is open
     let elapsed_since_blur =
         now_unix_millis().saturating_sub(LAST_POPOVER_BLUR_HIDE_MS.load(Ordering::SeqCst));
     if elapsed_since_blur < 250 {
@@ -299,7 +691,7 @@ fn toggle_tray_popover(app: &tauri::AppHandle, rect: Rect, click_pos: PhysicalPo
     }
 
     if win.is_visible().unwrap_or(false) {
-        let _ = win.hide();
+        hide_tray_popover_window(app);
         return;
     }
 
@@ -323,19 +715,19 @@ fn toggle_tray_popover(app: &tauri::AppHandle, rect: Rect, click_pos: PhysicalPo
         .as_ref()
         .map(|m| m.scale_factor())
         .or_else(|| win.scale_factor().ok())
-        .unwrap_or(2.0);
+        .unwrap_or(1.0);
 
     let (mon_x, mon_y, mon_w, mon_h) = monitor
         .as_ref()
         .map(|m| {
-            let p = m.position().to_logical::<f64>(scale);
-            let s = m.size().to_logical::<f64>(scale);
-            (p.x, p.y, s.width, s.height)
+            let p = m.position();
+            let s = m.size();
+            (p.x as f64, p.y as f64, s.width as f64, s.height as f64)
         })
-        .unwrap_or((0.0, 0.0, 1440.0, 900.0));
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
 
-    let raw_icon_pos = rect.position.to_logical::<f64>(scale);
-    let raw_icon_size = rect.size.to_logical::<f64>(scale);
+    let raw_icon_pos = rect.position.to_physical::<f64>(scale);
+    let raw_icon_size = rect.size.to_physical::<f64>(scale);
     let (icon_x, icon_y, icon_w, icon_h) = if raw_icon_size.width > 0.0 && raw_icon_size.height > 0.0
     {
         (
@@ -345,45 +737,44 @@ fn toggle_tray_popover(app: &tauri::AppHandle, rect: Rect, click_pos: PhysicalPo
             raw_icon_size.height,
         )
     } else {
-        let p = click_pos.to_logical::<f64>(scale);
-        (p.x - 12.0, p.y.min(28.0), 24.0, 24.0)
+        let half = 12.0 * scale;
+        (click_pos.x - half, click_pos.y - half, half * 2.0, half * 2.0)
     };
 
+    let win_scale = win.scale_factor().unwrap_or(scale);
     let (pop_w, pop_h) = win
         .outer_size()
         .ok()
         .map(|s| {
-            let ls = s.to_logical::<f64>(scale);
-            (ls.width.max(TRAY_POPOVER_WIDTH), ls.height.max(150.0))
+            let logical = s.to_logical::<f64>(win_scale);
+            (
+                logical.width.max(TRAY_POPOVER_WIDTH) * scale,
+                logical.height.max(TRAY_POPOVER_MIN_HEIGHT) * scale,
+            )
         })
-        .unwrap_or((TRAY_POPOVER_WIDTH, 240.0));
+        .unwrap_or((TRAY_POPOVER_WIDTH * scale, 260.0 * scale));
 
+    let margin = 4.0 * scale;
     let desired_x = icon_x + (icon_w / 2.0) - (pop_w / 2.0);
-    let max_x = (mon_x + mon_w - pop_w - 8.0).max(mon_x + 8.0);
-    let x = desired_x.clamp(mon_x + 8.0, max_x);
+    let max_x = (mon_x + mon_w - pop_w - margin).max(mon_x + margin);
+    let x = desired_x.clamp(mon_x + margin, max_x);
 
     let y = if icon_y > mon_y + mon_h / 2.0 {
-        (icon_y - pop_h - 8.0).max(mon_y + 8.0)
+        (icon_y - pop_h + 2.0 * scale).max(mon_y + margin)
     } else {
-        icon_y + icon_h + 6.0
+        (icon_y + icon_h - 2.0 * scale).min((mon_y + mon_h - pop_h - margin).max(mon_y + margin))
     };
 
-    let _ = win.set_position(LogicalPosition::new(x, y));
+    let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
     let _ = win.show();
     let _ = win.set_focus();
     let _ = app.emit("switchyard://tray-opened", ());
+    spawn_tray_open_stale_refresh(app);
+}
 
-    // Magpie-aligned on-open stale check: silently refresh active Codex & Gemini quotas if > 60s old
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        auto_refresh_stale_quotas(
-            &handle,
-            AutoRefreshScope::ActiveOnly {
-                max_age_secs: AUTO_REFRESH_INTERACTIVE_STALE_SECS,
-            },
-        )
-        .await;
-    });
+#[cfg(target_os = "macos")]
+fn toggle_tray_popover(app: &tauri::AppHandle, rect: Rect, click_pos: PhysicalPosition<f64>) {
+    macos_tray::toggle_tray_popover(app, rect, click_pos);
 }
 
 #[cfg(desktop)]
@@ -447,6 +838,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     }
 
     builder.build(app)?;
+    configure_tray_popover_window(app.handle());
     Ok(())
 }
 

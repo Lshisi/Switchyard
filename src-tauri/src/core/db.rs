@@ -1767,14 +1767,11 @@ impl Database {
             }
         }
         if let Some(ref addr) = req.last_addr {
-            let clean = addr
-                .trim()
-                .trim_start_matches("http://")
-                .trim_end_matches('/');
-            peer.last_addr = if clean.is_empty() {
+            let trimmed = addr.trim();
+            peer.last_addr = if trimmed.is_empty() {
                 None
             } else {
-                Some(clean.to_owned())
+                Some(crate::core::lan_sync::normalize_peer_addr(trimmed)?)
             };
         }
 

@@ -75,6 +75,8 @@ html.tray-mode,
 html.tray-mode body,
 html.tray-mode #root {
   background: transparent !important;
+  background-color: rgba(0, 0, 0, 0) !important;
+  color-scheme: normal;
   overflow: hidden;
   height: 100%;
 }

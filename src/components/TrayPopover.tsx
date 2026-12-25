@@ -195,22 +195,29 @@ export function TrayPopover() {
   }, [loadData]);
 
   // Fit native popover window height snugly to card content
+  const isMac = useMemo(
+    () => navigator.platform.toLowerCase().includes("mac"),
+    [],
+  );
+
   useEffect(() => {
     const el = cardRef.current;
     if (!el) return;
     let lastHeight = 0;
+    const minH = isMac ? 150 : 170;
+    const maxH = isMac ? 360 : 380;
     const syncHeight = () => {
       const h = Math.ceil(el.getBoundingClientRect().height);
       if (h > 60 && Math.abs(h - lastHeight) >= 2) {
         lastHeight = h;
-        void api.resizeTrayPopover(Math.min(360, Math.max(150, h)));
+        void api.resizeTrayPopover(Math.min(maxH, Math.max(minH, h)));
       }
     };
     syncHeight();
     const ro = new ResizeObserver(syncHeight);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [data]);
+  }, [data, isMac]);
 
   const handleRefresh = async () => {
     if (refreshing) return;
@@ -293,13 +300,20 @@ export function TrayPopover() {
   return (
     <div
       ref={cardRef}
-      className="w-full rounded-[12px] overflow-hidden flex flex-col select-none"
-      style={{
-        background: "var(--card)",
-        border: "1px solid var(--line)",
-        color: "var(--fg)",
-      }}
+      className={isMac ? "w-full" : "w-full p-[10px]"}
+      style={{ background: "transparent" }}
     >
+      <div
+        className="w-full rounded-[12px] overflow-hidden flex flex-col select-none"
+        style={{
+          background: "var(--card)",
+          border: "1px solid var(--line)",
+          color: "var(--fg)",
+          boxShadow: isMac
+            ? undefined
+            : "0 10px 24px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08)",
+        }}
+      >
       {/* Header */}
       <div
         className="px-3.5 h-[34px] shrink-0 flex items-center justify-between"
@@ -437,6 +451,7 @@ export function TrayPopover() {
         <span>查看账号与额度</span>
         <ChevronRight size={13} style={{ color: "var(--muted)" }} />
       </button>
+      </div>
     </div>
   );
 }

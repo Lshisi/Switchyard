@@ -57,10 +57,11 @@ use crate::core::importer::{
     commit_import, preview_import, suggested_source_dir, ImportCommitResult, ImportPreview,
 };
 use crate::core::lan_sync::{
-    apply_sync_bundle, client_exchange_sync_bundle, client_pair_with_peer, detect_lan_ipv4,
-    export_sync_bundle, generate_6digit_code, handle_server_pair, handle_server_sync,
-    local_device_name, peer_vault_key_ref, run_lan_server, ActivePairingWindow, LanSyncApplyReport,
-    LanSyncRuntime, LanSyncStatus, DEFAULT_LAN_PORT, LAN_PEER_KEY_KIND,
+    apply_sync_bundle, client_exchange_sync_bundle, client_pair_with_peer,
+    detect_lan_ipv4_candidates, export_sync_bundle, generate_6digit_code, handle_server_pair,
+    handle_server_sync, local_device_name, normalize_peer_addr, peer_vault_key_ref,
+    run_lan_server, ActivePairingWindow, LanSyncApplyReport, LanSyncRuntime, LanSyncStatus,
+    DEFAULT_LAN_PORT, LAN_PEER_KEY_KIND,
 };
 use crate::core::probe::probe_local_environment;
 use crate::core::totp::compute_current_totp;
@@ -2593,11 +2594,18 @@ fn build_lan_sync_status(runtime: &LanSyncRuntime, device_id: &str) -> LanSyncSt
             g.clone()
         });
 
+    let candidates = detect_lan_ipv4_candidates();
+    let local_address = candidates
+        .first()
+        .map(|c| c.address.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+
     LanSyncStatus {
         running: listening_port.is_some(),
         device_id: device_id.to_owned(),
         device_name: local_device_name(),
-        local_address: detect_lan_ipv4(),
+        local_address,
+        candidate_addresses: candidates,
         port: listening_port.unwrap_or(DEFAULT_LAN_PORT),
         active_pairing_code: active_pairing.as_ref().map(|w| w.code.clone()),
         pairing_expires_at: active_pairing.map(|w| w.expires_at.to_rfc3339()),
@@ -2634,7 +2642,7 @@ async fn ensure_lan_server_started(
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        run_lan_server(listener, stop_rx, move |path, body| {
+        run_lan_server(listener, stop_rx, move |path, body, remote_addr| {
             let Some(app_state) = app_handle.try_state::<AppState>() else {
                 return Err((500, "应用状态未就绪".to_owned()));
             };
@@ -2655,6 +2663,7 @@ async fn ensure_lan_server_started(
                         &guard.db,
                         &guard.vault,
                         body,
+                        Some(remote_addr.ip()),
                     );
                     if res.is_ok() {
                         // One-time pairing code consumed after successful verification.
@@ -2668,6 +2677,7 @@ async fn ensure_lan_server_started(
                             "ok",
                             None,
                         );
+                        let _ = app_handle.emit("switchyard://lan-sync-updated", ());
                     }
                     res
                 }
@@ -2684,6 +2694,7 @@ async fn ensure_lan_server_started(
                             "ok",
                             None,
                         );
+                        let _ = app_handle.emit("switchyard://lan-sync-updated", ());
                     }
                     res
                 }
@@ -2748,22 +2759,22 @@ pub async fn pair_lan_peer(
     peer_addr: String,
     code: String,
 ) -> AppResult<Vec<PairedPeerSummary>> {
-    let clean_addr = peer_addr
-        .trim()
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_owned();
+    let clean_addr = normalize_peer_addr(&peer_addr)?;
     let clean_code = code.trim().to_owned();
-    if clean_addr.is_empty() {
-        return Err(AppError::InvalidInput("请输入对方局域网地址（如 192.168.1.10:38420）".to_owned()));
-    }
     if clean_code.len() != 6 || !clean_code.chars().all(|c| c.is_ascii_digit()) {
         return Err(AppError::InvalidInput("请输入 6 位数字配对码".to_owned()));
     }
 
     let local_device_id = lock_state(&state)?.device_id.clone();
+    let local_listen_port = state
+        .lan_runtime
+        .listening_port
+        .lock()
+        .ok()
+        .and_then(|g| *g);
     let (remote_id, remote_name, remote_os, shared_key) =
-        client_pair_with_peer(&local_device_id, &clean_addr, &clean_code).await?;
+        client_pair_with_peer(&local_device_id, local_listen_port, &clean_addr, &clean_code)
+            .await?;
 
     let guard = lock_state(&state)?;
     let key_ref = peer_vault_key_ref(&remote_id);

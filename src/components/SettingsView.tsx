@@ -150,10 +150,27 @@ export function SettingsView({
 
   // LAN sync state
   const [lanBusy, setLanBusy] = useState(false);
+  const [refreshingLanAddr, setRefreshingLanAddr] = useState(false);
   const [pairAddr, setPairAddr] = useState("");
   const [pairCode, setPairCode] = useState("");
   const [syncingPeerId, setSyncingPeerId] = useState<string | null>(null);
   const [editingPeerAddr, setEditingPeerAddr] = useState<Record<string, string>>({});
+  const [editingPeerId, setEditingPeerId] = useState<string | null>(null);
+
+  const handleRefreshLanStatus = async (silent = false) => {
+    setRefreshingLanAddr(true);
+    try {
+      const next = await api.getLanSyncStatus();
+      onLanSyncChange(next);
+      if (!silent) {
+        onNotify(`已刷新本机局域网地址 (${next.localAddress}:${next.port})`);
+      }
+    } catch (err) {
+      if (!silent) onNotify(String(err));
+    } finally {
+      setRefreshingLanAddr(false);
+    }
+  };
 
   // Import state
   const [importSource, setImportSource] = useState<"magpie" | "cockpit_tools">("magpie");
@@ -225,6 +242,10 @@ export function SettingsView({
     try {
       const peers = await api.updateLanPeerPolicy(req);
       onPairedPeersChange(peers);
+      if (req.lastAddr !== undefined) {
+        setEditingPeerId(null);
+        onNotify("已更新设备地址");
+      }
     } catch (err) {
       onNotify(String(err));
     }
@@ -327,6 +348,9 @@ export function SettingsView({
             setSub(next);
             if (next === "import" && !importPath) {
               void handleSuggestPath(importSource);
+            }
+            if (next === "lan") {
+              void handleRefreshLanStatus(true);
             }
           }}
           options={[
@@ -593,7 +617,7 @@ export function SettingsView({
                     <span className={lanSync.running ? "dot-live" : "dot-idle"} />
                     <span className="text-sm font-medium">允许局域网设备连接本机</span>
                   </div>
-                  <div className="font-mono-num mt-0.5 flex items-center gap-2" style={{ color: "var(--muted)" }}>
+                  <div className="font-mono-num mt-0.5 flex flex-wrap items-center gap-2" style={{ color: "var(--muted)" }}>
                     <span>
                       {lanSync.localAddress}:{lanSync.port}
                     </span>
@@ -611,7 +635,48 @@ export function SettingsView({
                       <Copy size={11} />
                       复制地址
                     </button>
+                    <button
+                      type="button"
+                      disabled={refreshingLanAddr}
+                      className="inline-flex items-center gap-1 hover:underline"
+                      style={{ color: "var(--muted)" }}
+                      onClick={() => void handleRefreshLanStatus(false)}
+                    >
+                      <RefreshCw
+                        size={11}
+                        className={refreshingLanAddr ? "animate-spin" : ""}
+                      />
+                      刷新
+                    </button>
                   </div>
+                  {(lanSync.candidateAddresses?.length ?? 0) > 1 && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                        其他可用地址:
+                      </span>
+                      {lanSync.candidateAddresses.slice(1, 5).map((cand) => (
+                        <button
+                          key={cand.address}
+                          type="button"
+                          className="font-mono-num text-[11px] px-2 py-0.5 rounded hover:underline"
+                          style={{
+                            background: "var(--pill)",
+                            color: "var(--fg-2)",
+                          }}
+                          title={`点击复制 ${cand.address}:${lanSync.port} (${cand.interfaceName})`}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(
+                              `${cand.address}:${lanSync.port}`,
+                            );
+                            onNotify(`已复制 ${cand.address}:${lanSync.port}`);
+                          }}
+                        >
+                          {cand.address}
+                          {cand.interfaceName ? ` · ${cand.interfaceName}` : ""}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -658,7 +723,7 @@ export function SettingsView({
               <input
                 value={pairAddr}
                 onChange={(e) => setPairAddr(e.target.value)}
-                placeholder="对方地址，例如 192.168.1.10:38420"
+                placeholder="对方地址，如 192.168.1.10（默认端口 38420）"
                 className="mg-input flex-1 min-w-[200px] px-3 py-1.5 font-mono-num"
               />
               <input
@@ -705,11 +770,31 @@ export function SettingsView({
                               {peer.os}
                             </span>
                           </div>
-                          <div className="mt-0.5 font-mono-num" style={{ color: "var(--muted)" }}>
-                            {peer.lastAddr ? peer.lastAddr : "未记录主动地址"}
-                            {peer.lastSeenAt
-                              ? ` · 最近同步 ${new Date(peer.lastSeenAt).toLocaleTimeString()}`
-                              : ""}
+                          <div className="mt-0.5 font-mono-num flex flex-wrap items-center gap-1.5" style={{ color: "var(--muted)" }}>
+                            <span>{peer.lastAddr ? peer.lastAddr : "未记录主动地址"}</span>
+                            <button
+                              type="button"
+                              className="text-[11px] hover:underline"
+                              style={{ color: "var(--accent)" }}
+                              onClick={() => {
+                                if (editingPeerId === peer.deviceId) {
+                                  setEditingPeerId(null);
+                                } else {
+                                  setEditingPeerAddr((prev) => ({
+                                    ...prev,
+                                    [peer.deviceId]: peer.lastAddr ?? "",
+                                  }));
+                                  setEditingPeerId(peer.deviceId);
+                                }
+                              }}
+                            >
+                              {editingPeerId === peer.deviceId ? "取消" : "修改地址"}
+                            </button>
+                            {peer.lastSeenAt && (
+                              <span>
+                                · 最近同步 {new Date(peer.lastSeenAt).toLocaleTimeString()}
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -751,7 +836,7 @@ export function SettingsView({
                         </div>
                       </div>
 
-                      {!peer.lastAddr && (
+                      {(!peer.lastAddr || editingPeerId === peer.deviceId) && (
                         <div className="flex items-center gap-2">
                           <input
                             value={draftAddr}
@@ -761,7 +846,7 @@ export function SettingsView({
                                 [peer.deviceId]: e.target.value,
                               }))
                             }
-                            placeholder="填写对方局域网地址（IP:38420）以主动发起同步"
+                            placeholder="填写对方局域网 IP（如 192.168.1.10，默认端口 38420）"
                             className="mg-input flex-1 px-2.5 py-1 font-mono-num"
                           />
                           <button

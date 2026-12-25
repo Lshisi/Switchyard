@@ -84,21 +84,26 @@ export default function App() {
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void listen("switchyard://quotas-updated", () => {
-      void loadAll(false);
-    })
-      .then((fn) => {
+    const unlisteners: Array<() => void> = [];
+    void Promise.all([
+      listen("switchyard://quotas-updated", () => {
+        void loadAll(false);
+      }),
+      listen("switchyard://lan-sync-updated", () => {
+        void loadAll(false);
+      }),
+    ])
+      .then((fns) => {
         if (disposed) {
-          fn();
+          for (const fn of fns) fn();
         } else {
-          unlisten = fn;
+          unlisteners.push(...fns);
         }
       })
       .catch(() => {});
     return () => {
       disposed = true;
-      unlisten?.();
+      for (const fn of unlisteners) fn();
     };
   }, [loadAll]);
 
