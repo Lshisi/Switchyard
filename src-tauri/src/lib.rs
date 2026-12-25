@@ -36,7 +36,17 @@ pub use crate::tray::refresh_tray_menu;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    {
+        // Must be registered first so a duplicate launch wakes the existing instance
+        // (even when hidden in the tray) before opening SQLite or binding local ports.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
@@ -90,7 +100,12 @@ pub fn run() {
             }
 
             #[cfg(desktop)]
-            tray::setup_tray(app)?;
+            {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.center();
+                }
+                tray::setup_tray(app)?;
+            }
 
             crate::core::scheduler::spawn_background_scheduler(app.handle().clone());
 
