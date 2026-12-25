@@ -66,6 +66,23 @@ fn is_codex_desktop_main_process(exe_path: &str) -> bool {
     }
 }
 
+/// Windows 桌面端也会从版本子目录启动服务，同一文件被终端调用时不能重载。
+#[cfg(target_os = "windows")]
+fn is_windows_cached_app_server(exe: &Path, args: &[String], parent: Option<&Path>) -> bool {
+    let Some(bin) = exe.parent().and_then(Path::parent) else {
+        return false;
+    };
+    exe.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("codex.exe"))
+        && bin
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"\appdata\local\openai\codex\bin")
+        && parent.is_some_and(|path| is_codex_desktop_main_process(&path.to_string_lossy()))
+        && has_direct_app_server_subcommand(args)
+}
+
+/// 只收集可重载的服务进程，单独记录桌面端是否仍在运行。
 fn scan_codex_processes() -> (Vec<Pid>, bool) {
     let mut sys = System::new();
     let refresh = ProcessRefreshKind::nothing()
@@ -77,9 +94,10 @@ fn scan_codex_processes() -> (Vec<Pid>, bool) {
     let mut desktop_running = false;
 
     for (pid, proc_info) in sys.processes() {
-        let Some(exe) = proc_info.exe().map(Path::to_string_lossy) else {
+        let Some(path) = proc_info.exe() else {
             continue;
         };
+        let exe = path.to_string_lossy();
         if is_codex_desktop_main_process(&exe) {
             desktop_running = true;
         }
@@ -90,15 +108,24 @@ fn scan_codex_processes() -> (Vec<Pid>, bool) {
             .collect();
         if is_codex_desktop_app_server(&exe, &args) {
             app_servers.push(*pid);
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let parent = proc_info
+                .parent()
+                .and_then(|id| sys.process(id))
+                .and_then(|p| p.exe());
+            if is_windows_cached_app_server(path, &args, parent) {
+                app_servers.push(*pid);
+            }
         }
     }
 
     (app_servers, desktop_running)
 }
 
-/// Reloads Codex Desktop cleanly after an account/provider switch by terminating only its
-/// bundled `codex app-server` child process and waiting for the desktop app to respawn a fresh one.
-/// Never kills the user's desktop window unasked (except Windows timeout fallback when explicitly enabled).
+/// 仅终止已识别的桌面端服务并等待其重新启动。Windows 超时后仅在用户允许时重启桌面端。
 pub async fn reload_codex_app_server(allow_windows_auto_reopen: bool) -> CodexReloadResult {
     let (old_pids, desktop_running) = scan_codex_processes();
     if !desktop_running && old_pids.is_empty() {
@@ -213,6 +240,30 @@ pub fn relaunch_codex_desktop() -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 同一个缓存程序仅在桌面端直接启动服务时匹配，父进程未知时也应跳过。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_cached_server_requires_desktop_parent_and_direct_command() {
+        let exe = Path::new(r"C:\Users\test\AppData\Local\OpenAI\Codex\bin\build1\codex.exe");
+        let desktop = Some(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26\app\ChatGPT.exe",
+        ));
+        let shell = Some(Path::new(r"C:\Windows\System32\cmd.exe"));
+        let mut args = vec![
+            "codex.exe".into(),
+            "-c".into(),
+            "foo=1".into(),
+            "app-server".into(),
+        ];
+        assert!(is_windows_cached_app_server(exe, &args, desktop));
+        assert!(!is_windows_cached_app_server(exe, &args, shell));
+        assert!(!is_windows_cached_app_server(exe, &args, None));
+        let unrelated = Path::new(r"C:\other\bin\build1\codex.exe");
+        assert!(!is_windows_cached_app_server(unrelated, &args, desktop));
+        args.push("daemon".into());
+        assert!(!is_windows_cached_app_server(exe, &args, desktop));
+    }
 
     #[test]
     fn app_server_matcher_should_match_bundled_macos_app_server_only() {
