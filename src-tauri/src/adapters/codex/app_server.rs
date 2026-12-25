@@ -1,8 +1,10 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use sysinfo::Signal;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::error::{AppError, AppResult};
@@ -199,31 +201,212 @@ pub async fn reload_codex_app_server(allow_windows_auto_reopen: bool) -> CodexRe
     }
 }
 
+/// Detects a Windows Microsoft Store / MSIX Codex package family name (`OpenAI.Codex_*`)
+/// from the user-readable `%LOCALAPPDATA%\Packages` directory.
+#[cfg(target_os = "windows")]
+pub fn detect_windows_codex_store_package_family() -> Option<String> {
+    let packages_dir = dirs::data_local_dir()?.join("Packages");
+    let entries = std::fs::read_dir(packages_dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.to_ascii_lowercase().starts_with("openai.codex_") {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Finds a standalone Windows Codex Desktop executable (`Codex.exe`), if installed.
+#[cfg(target_os = "windows")]
+pub fn find_windows_standalone_codex_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(local) = dirs::data_local_dir() {
+        candidates.push(local.join("Programs").join("Codex").join("Codex.exe"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("Codex").join("Codex.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn scan_codex_main_processes() -> Vec<(Pid, PathBuf)> {
+    let mut sys = System::new();
+    let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+
+    let mut mains = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let Some(exe) = proc_info.exe() else {
+            continue;
+        };
+        if is_codex_desktop_main_process(&exe.to_string_lossy()) {
+            mains.push((*pid, exe.to_path_buf()));
+        }
+    }
+    mains
+}
+
+#[cfg(target_os = "macos")]
+fn app_bundle_from_macos_exe(exe: &Path) -> Option<PathBuf> {
+    exe.parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+        .map(Path::to_path_buf)
+}
+
 /// Explicitly quits and relaunches Codex Desktop when confirmed by the user.
+/// Uses polite process termination (`SIGTERM` on macOS, `WM_CLOSE` via hidden `taskkill` on Windows)
+/// to avoid macOS AppleScript Automation popups and Windows console window flashes.
 pub fn relaunch_codex_desktop() -> AppResult<()> {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("osascript")
-            .args(["-e", "tell application id \"com.openai.codex\" to quit"])
-            .status();
-        std::thread::sleep(Duration::from_millis(800));
-        let status = Command::new("open")
-            .args(["-b", "com.openai.codex"])
-            .status()?;
-        if !status.success() {
-            return Err(AppError::InvalidInput("无法重新启动 Codex 桌面端".to_owned()));
+        let running = scan_codex_main_processes();
+        let bundle_hint = running
+            .first()
+            .and_then(|(_, exe)| app_bundle_from_macos_exe(exe));
+
+        if !running.is_empty() {
+            let mut sys = System::new();
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            for (pid, _) in &running {
+                if let Some(p) = sys.process(*pid) {
+                    if p.kill_with(Signal::Term).is_none() {
+                        let _ = p.kill();
+                    }
+                }
+            }
+            let deadline = Instant::now() + Duration::from_millis(3500);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(120));
+                if scan_codex_main_processes().is_empty() {
+                    break;
+                }
+            }
+            let remaining = scan_codex_main_processes();
+            if !remaining.is_empty() {
+                let mut sys = System::new();
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                for (pid, _) in &remaining {
+                    if let Some(p) = sys.process(*pid) {
+                        let _ = p.kill();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
-        Ok(())
+
+        if let Some(bundle) = bundle_hint.filter(|p| p.exists()) {
+            if Command::new("open")
+                .arg(&bundle)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Ok(());
+            }
+        }
+        if Command::new("open")
+            .args(["-b", "com.openai.codex"])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+        let home = dirs::home_dir().unwrap_or_default();
+        for fallback in [
+            PathBuf::from("/Applications/Codex.app"),
+            home.join("Applications/Codex.app"),
+            PathBuf::from("/Applications/ChatGPT.app"),
+            home.join("Applications/ChatGPT.app"),
+        ] {
+            if fallback.exists()
+                && Command::new("open")
+                    .arg(&fallback)
+                    .status()
+                    .is_ok_and(|s| s.success())
+            {
+                return Ok(());
+            }
+        }
+        Err(AppError::InvalidInput("无法重新启动 Codex 桌面端".to_owned()))
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
-            .args(["/IM", "ChatGPT.exe", "/T", "/F"])
-            .status();
-        std::thread::sleep(Duration::from_millis(800));
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let running = scan_codex_main_processes();
+        let was_store = running.iter().any(|(_, exe)| {
+            exe.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("\\windowsapps\\openai.codex_")
+        });
+        let standalone_hint = running
+            .iter()
+            .find(|(_, exe)| {
+                !exe.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("\\windowsapps\\")
+            })
+            .map(|(_, exe)| exe.clone());
+
+        if !running.is_empty() {
+            // Send polite WM_CLOSE first (no /F, no flashing console window).
+            for (pid, _) in &running {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.as_u32().to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            let deadline = Instant::now() + Duration::from_millis(3500);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(120));
+                if scan_codex_main_processes().is_empty() {
+                    break;
+                }
+            }
+            let remaining = scan_codex_main_processes();
+            if !remaining.is_empty() {
+                let mut sys = System::new();
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                for (pid, _) in &remaining {
+                    if let Some(p) = sys.process(*pid) {
+                        let _ = p.kill();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+
+        if let Some(exe) = standalone_hint
+            .filter(|p| p.is_file())
+            .or_else(|| (!was_store).then(find_windows_standalone_codex_exe).flatten())
+        {
+            Command::new(exe).spawn()?;
+            return Ok(());
+        }
+
+        let family = detect_windows_codex_store_package_family()
+            .unwrap_or_else(|| "OpenAI.Codex_2p2nqsd0c76g0".to_owned());
         let status = Command::new("explorer.exe")
-            .arg("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App")
+            .arg(format!("shell:AppsFolder\\{family}!App"))
             .status()?;
         if !status.success() {
             return Err(AppError::InvalidInput("无法重新启动 Codex 桌面端".to_owned()));

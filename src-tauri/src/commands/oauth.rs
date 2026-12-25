@@ -129,10 +129,28 @@ pub fn cancel_codex_oauth_login(state: State<'_, AppState>, flow_id: Option<Stri
     state.pending_oauth.cancel(flow_id.as_deref());
 }
 
-/// 桌面端页面只使用本机官方状态，不能从额度或上次切换结果推断。
+/// 桌面端页面只使用本机官方状态，并将结果同步到共享状态与系统托盘（解决 macOS 托盘未触发切换前不同步的问题）。
 #[tauri::command]
-pub async fn antigravity_local_login_email() -> AppResult<Option<String>> {
-    local_login_email().await
+pub async fn antigravity_local_login_email(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<Option<String>> {
+    let email = local_login_email().await?;
+    let canonical = email.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let changed = if let Ok(mut guard) = lock_state(&state) {
+        if guard.active_antigravity_identity != canonical {
+            guard.active_antigravity_identity = canonical;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        crate::refresh_tray_menu(&app);
+    }
+    Ok(email)
 }
 
 /// 由官方登录状态决定授权环境，回调阶段不允许更换目标。

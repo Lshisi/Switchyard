@@ -7,6 +7,8 @@ use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+#[cfg(target_os = "windows")]
+use crate::adapters::codex::app_server::find_windows_standalone_codex_exe;
 use crate::adapters::codex::auth_store::{
     default_codex_home, write_codex_auth_at, CodexCredentialBlob,
 };
@@ -40,13 +42,7 @@ pub fn resolve_codex_desktop_executable() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(local) = dirs::data_local_dir() {
-            let direct = local.join("Programs").join("Codex").join("Codex.exe");
-            if direct.is_file() {
-                return Some(direct);
-            }
-        }
-        None
+        find_windows_standalone_codex_exe()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -196,9 +192,27 @@ fn link_asset(source: &Path, dest: &Path) {
 #[cfg(windows)]
 fn link_asset(source: &Path, dest: &Path) {
     if source.is_dir() {
-        let _ = std::os::windows::fs::symlink_dir(source, dest);
+        if std::os::windows::fs::symlink_dir(source, dest).is_ok() {
+            return;
+        }
+        // Directory junctions (`mklink /J`) work on Windows without Administrator privileges
+        // or Developer Mode, matching macOS symlink ergonomics for non-elevated users.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(dest)
+            .arg(source)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
     } else if source.is_file() {
-        let _ = std::os::windows::fs::symlink_file(source, dest);
+        if std::os::windows::fs::symlink_file(source, dest).is_ok() {
+            return;
+        }
+        if fs::hard_link(source, dest).is_ok() {
+            return;
+        }
+        let _ = fs::copy(source, dest);
     }
 }
 

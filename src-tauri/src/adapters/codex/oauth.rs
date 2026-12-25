@@ -188,15 +188,51 @@ const FALLBACK_CODEX_CLI_VERSION: &str = "0.180.0";
 fn detected_codex_client_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            let home = dirs::home_dir().unwrap_or_default();
-            let candidates = [
-                PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-package.json"),
-                PathBuf::from("/Applications/Codex.app/Contents/Resources/codex-cli/codex-package.json"),
-                home.join("Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-package.json"),
-                home.join("Applications/Codex.app/Contents/Resources/codex-cli/codex-package.json"),
-            ];
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            #[cfg(target_os = "macos")]
+            {
+                let home = dirs::home_dir().unwrap_or_default();
+                candidates.extend([
+                    PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-package.json"),
+                    PathBuf::from("/Applications/Codex.app/Contents/Resources/codex-cli/codex-package.json"),
+                    home.join("Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-package.json"),
+                    home.join("Applications/Codex.app/Contents/Resources/codex-cli/codex-package.json"),
+                ]);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(local) = dirs::data_local_dir() {
+                    candidates.push(
+                        local
+                            .join("Programs")
+                            .join("Codex")
+                            .join("resources")
+                            .join("codex-cli")
+                            .join("codex-package.json"),
+                    );
+                }
+                if let Some(pf) = std::env::var_os("ProgramFiles") {
+                    candidates.push(
+                        PathBuf::from(pf)
+                            .join("Codex")
+                            .join("resources")
+                            .join("codex-cli")
+                            .join("codex-package.json"),
+                    );
+                }
+                if let Some(roaming) = dirs::config_dir() {
+                    candidates.push(
+                        roaming
+                            .join("npm")
+                            .join("node_modules")
+                            .join("@openai")
+                            .join("codex")
+                            .join("package.json"),
+                    );
+                }
+            }
             for path in candidates {
                 if let Ok(raw) = std::fs::read_to_string(&path) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {

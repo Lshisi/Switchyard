@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use tauri::{AppHandle, State};
 
+use crate::adapters::antigravity::credential::restore_keyring_backup;
 use crate::adapters::codex::instances::hydrate_instance_runtime_state;
 use crate::core::atomic_config::{create_config_backup, restore_config_backup};
 use crate::core::importer::{
@@ -109,7 +110,11 @@ pub fn restore_backup(
 ) -> AppResult<Vec<ConfigBackupRecord>> {
     let guard = lock_state(&state)?;
     let record = guard.db.get_backup(&backup_id)?;
-    restore_config_backup(&record)?;
+    if record.target_path.starts_with("keyring:") {
+        restore_keyring_backup(&record)?;
+    } else {
+        restore_config_backup(&record)?;
+    }
     guard.db.mark_backup_restored(&backup_id)?;
     let _ = guard.db.append_log(
         "backup",

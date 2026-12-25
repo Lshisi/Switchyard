@@ -348,6 +348,29 @@ fn use_shared_login(status: AppResult<Option<String>>) -> bool {
     matches!(status, Ok(None))
 }
 
+#[cfg(unix)]
+fn create_unix_no_browser_shim_dir(temp_root: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = temp_root.join("no-browser-bin");
+    fs::create_dir_all(&bin_dir)?;
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700))?;
+
+    for name in ["open", "xdg-open"] {
+        let shim = bin_dir.join(name);
+        fs::write(&shim, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(bin_dir)
+}
+
+#[cfg(unix)]
+fn prepend_path_env(dir: &Path) -> io::Result<std::ffi::OsString> {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&existing));
+    std::env::join_paths(paths).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
 /// 根据本机状态选择授权环境，自动和手动回调都使用同一选择规则。
 pub async fn prepare_antigravity_oauth_session(
     expected_email: Option<String>,
@@ -368,11 +391,30 @@ pub async fn prepare_antigravity_oauth_session(
         build_isolated_agy_command(&binary, temp_dir.path())
     };
     cmd.arg("login");
-    if cfg!(windows) && !manual {
-        // 仅限制子进程查找 rundll32，避免 agy 拉起有登录记录的默认浏览器。
-        cmd.env("PATH", temp_dir.path()).env_remove("NO_BROWSER");
-    } else {
+    if manual {
         cmd.arg("--no-browser");
+    } else {
+        #[cfg(windows)]
+        {
+            // 仅限制子进程查找 rundll32，避免 agy 拉起有登录记录的默认浏览器，
+            // 同时保留本地 localhost 回环回调服务器实现免粘贴自动完成。
+            cmd.env("PATH", temp_dir.path()).env_remove("NO_BROWSER");
+        }
+        #[cfg(unix)]
+        {
+            // macOS / Linux 通过在 PATH 最前放置无害的 `open` / `xdg-open` shim
+            // 阻止 agy 拉起默认浏览器，同时保留原 PATH（含 `/usr/bin/security` 等系统工具）
+            // 并启用本地 localhost 回环自动回调。
+            let temp_root = temp_dir.path().to_path_buf();
+            let shim_dir =
+                tokio::task::spawn_blocking(move || create_unix_no_browser_shim_dir(&temp_root))
+                    .await
+                    .map_err(|_| AppError::InvalidInput("准备无痕登录环境失败".to_owned()))?
+                    .map_err(|e| AppError::InvalidInput(format!("准备无痕登录环境失败: {e}")))?;
+            let next_path = prepend_path_env(&shim_dir)
+                .map_err(|e| AppError::InvalidInput(format!("配置无痕登录 PATH 失败: {e}")))?;
+            cmd.env("PATH", next_path).env_remove("NO_BROWSER");
+        }
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -854,5 +896,23 @@ exit /b 0
             r#"{{"token":{{"access_token":"ya29.ok","refresh_token":"1//ref","expiry":"{future}"}},"id_token":"{header}.{body}.sig"}}"#
         );
         assert!(build_verified_oauth_blob(&mismatched_jwt, true, "user@gmail.com", None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_no_browser_shim_should_intercept_open_while_preserving_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = create_unix_no_browser_shim_dir(dir.path()).unwrap();
+        assert!(shim_dir.join("open").is_file());
+        assert!(shim_dir.join("xdg-open").is_file());
+        let joined = prepend_path_env(&shim_dir).unwrap();
+        let mut parts = std::env::split_paths(&joined);
+        assert_eq!(parts.next().as_deref(), Some(shim_dir.as_path()));
+
+        let status = std::process::Command::new(shim_dir.join("open"))
+            .arg("https://accounts.google.com/o/oauth2/auth")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }

@@ -98,10 +98,12 @@ pub fn find_agy_cli() -> Option<PathBuf> {
             if let Some(local_data) = dirs::data_local_dir() {
                 candidates.push(local_data.join("agy").join("bin").join("agy.exe"));
             }
+            candidates.push(h.join(".gemini").join("bin").join("agy.exe"));
             candidates.push(h.join(".local").join("bin").join("agy.exe"));
         }
         #[cfg(not(target_os = "windows"))]
         {
+            candidates.push(h.join(".gemini").join("bin").join("agy"));
             candidates.push(h.join(".local").join("bin").join("agy"));
             candidates.push(h.join(".antigravity").join("bin").join("agy"));
         }

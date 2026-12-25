@@ -11,7 +11,7 @@ use crate::adapters::antigravity::credential::{
 };
 use crate::adapters::antigravity::process::{
     launch_antigravity_desktop, relaunch_antigravity_desktop_after_switch,
-    stop_antigravity_desktop_for_switch,
+    restore_antigravity_after_failed_switch, stop_antigravity_desktop_for_switch,
 };
 use crate::adapters::antigravity::quota::fetch_antigravity_quota_via_cli;
 use crate::adapters::codex::app_server::{relaunch_codex_desktop, reload_codex_app_server};
@@ -488,9 +488,7 @@ pub async fn switch_antigravity_account(
     let backup = match switch_res {
         Ok(bk) => bk,
         Err(err) => {
-            if stopped.was_running {
-                let _ = relaunch_antigravity_desktop_after_switch(&stopped);
-            }
+            restore_antigravity_after_failed_switch(&stopped);
             return Err(err);
         }
     };

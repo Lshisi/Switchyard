@@ -2,6 +2,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::adapters::antigravity::quota::find_agy_cli;
+#[cfg(target_os = "windows")]
+use crate::adapters::codex::app_server::{
+    detect_windows_codex_store_package_family, find_windows_standalone_codex_exe,
+};
+use crate::adapters::codex::pelican::resolve_official_codex_cli;
 use crate::models::EnvironmentProbe;
 
 /// Performs a read-only probe of local Codex and Antigravity Desktop installations.
@@ -51,12 +56,8 @@ fn detect_codex_desktop_installed() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(local) = dirs::data_local_dir() {
-            if local.join("Programs").join("Codex").exists() {
-                return true;
-            }
-        }
-        false
+        find_windows_standalone_codex_exe().is_some()
+            || detect_windows_codex_store_package_family().is_some()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -66,6 +67,9 @@ fn detect_codex_desktop_installed() -> bool {
 
 fn detect_codex_cli_version() -> Option<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(resolved) = resolve_official_codex_cli() {
+        candidates.push(resolved);
+    }
     #[cfg(target_os = "macos")]
     {
         candidates.push(PathBuf::from(
@@ -81,13 +85,32 @@ fn detect_codex_cli_version() -> Option<String> {
         if bin.is_absolute() && !bin.is_file() {
             continue;
         }
-        let mut cmd = Command::new(&bin);
+        let mut cmd = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let is_cmd_shim = bin
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")
+                    });
+                let mut c = if is_cmd_shim {
+                    let mut wrapper = Command::new("cmd.exe");
+                    wrapper.arg("/C").arg(&bin);
+                    wrapper
+                } else {
+                    Command::new(&bin)
+                };
+                c.creation_flags(0x0800_0000);
+                c
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Command::new(&bin)
+            }
+        };
         cmd.arg("--version");
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
         if let Ok(output) = cmd.output() {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -110,7 +133,21 @@ fn detect_antigravity_desktop_installed() -> bool {
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = dirs::data_local_dir() {
-            if local.join("Programs").join("Antigravity").exists() {
+            if local
+                .join("Programs")
+                .join("Antigravity")
+                .join("Antigravity.exe")
+                .is_file()
+            {
+                return true;
+            }
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            if PathBuf::from(pf)
+                .join("Antigravity")
+                .join("Antigravity.exe")
+                .is_file()
+            {
                 return true;
             }
         }

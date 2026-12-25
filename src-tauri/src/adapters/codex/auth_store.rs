@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use sha2::{Digest, Sha256};
 
 use crate::core::atomic_config::write_private_atomic;
 use crate::error::{AppError, AppResult};
 
 pub const CODEX_VAULT_CREDENTIAL_KIND: &str = "codex_oauth_credential";
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const CODEX_KEYCHAIN_SERVICE: &str = "Codex Auth";
 
 /// Native `~/.codex/auth.json` schema compatible with official Codex CLI & Desktop.
@@ -211,11 +213,18 @@ pub fn read_codex_auth_at(codex_home: &Path) -> AppResult<Option<CodexAuthFile>>
         }
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = read_windows_codex_keyring_auth(codex_home) {
+        if let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) {
+            return Ok(Some(parsed));
+        }
+    }
+
     Ok(None)
 }
 
 /// Atomically writes a ChatGPT OAuth credential blob into `~/.codex/auth.json` (0600 on Unix),
-/// and updates macOS Codex Keychain if an existing Codex Auth entry is present.
+/// and updates Codex OS keyring (`Codex Auth`) if configured & present on macOS or Windows.
 pub fn write_codex_auth_at(codex_home: &Path, blob: &CodexCredentialBlob) -> AppResult<()> {
     let auth_file = CodexAuthFile {
         auth_mode: Some("chatgpt".to_owned()),
@@ -236,6 +245,13 @@ pub fn write_codex_auth_at(codex_home: &Path, blob: &CodexCredentialBlob) -> App
     {
         if let Ok(compact) = serde_json::to_string(&auth_file) {
             let _ = sync_macos_codex_keychain_if_present(codex_home, &compact);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(compact) = serde_json::to_string(&auth_file) {
+            let _ = sync_windows_codex_keyring_if_present(codex_home, &compact);
         }
     }
 
@@ -273,8 +289,8 @@ pub fn detect_codex_active_mode(codex_home: &Path) -> CodexActiveMode {
     CodexActiveMode::Unconfigured
 }
 
-/// Computes Codex CLI's macOS Keychain account identifier: `cli|<first 16 hex of SHA-256(canonical CODEX_HOME)>`.
-#[cfg(target_os = "macos")]
+/// Computes Codex CLI's OS keyring account identifier: `cli|<first 16 hex of SHA-256(canonical CODEX_HOME)>`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn codex_keychain_account_key(codex_home: &Path) -> String {
     let canonical = fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
@@ -286,7 +302,7 @@ fn codex_keychain_account_key(codex_home: &Path) -> String {
     format!("cli|{hex}")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn codex_credentials_store_mode(codex_home: &Path) -> String {
     let config_path = codex_home.join("config.toml");
     fs::read_to_string(&config_path)
@@ -298,6 +314,35 @@ fn codex_credentials_store_mode(codex_home: &Path) -> String {
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| "file".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_codex_keyring_auth(codex_home: &Path) -> Option<String> {
+    let store_mode = codex_credentials_store_mode(codex_home);
+    if store_mode != "keyring" && store_mode != "auto" {
+        return None;
+    }
+    let account_key = codex_keychain_account_key(codex_home);
+    let entry = keyring::Entry::new(CODEX_KEYCHAIN_SERVICE, &account_key).ok()?;
+    let text = entry.get_password().ok()?.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_codex_keyring_if_present(codex_home: &Path, json_line: &str) -> Result<(), ()> {
+    // Only touch Windows Credential Manager when Codex is explicitly configured for keyring storage
+    // and already has an existing entry (official Rust Codex CLI uses `keyring` crate directly).
+    let store_mode = codex_credentials_store_mode(codex_home);
+    if store_mode != "keyring" && store_mode != "auto" {
+        return Ok(());
+    }
+    let account_key = codex_keychain_account_key(codex_home);
+    let entry = keyring::Entry::new(CODEX_KEYCHAIN_SERVICE, &account_key).map_err(|_| ())?;
+    if entry.get_password().is_err() {
+        return Ok(());
+    }
+    let _ = entry.set_password(json_line);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

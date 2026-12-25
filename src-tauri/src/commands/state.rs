@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::adapters::antigravity::credential::{
-    default_gemini_dir, detect_active_antigravity_email_file_only,
+    default_gemini_dir, detect_active_antigravity_email_silent,
 };
 use crate::adapters::antigravity::oauth::PendingAntigravityOAuth;
 use crate::adapters::codex::auth_store::{
@@ -114,7 +114,7 @@ pub(crate) fn decorate_accounts_with_agy(
     let mode = detect_codex_active_mode(&codex_home);
     let agy_active = cached_agy_identity
         .map(ToOwned::to_owned)
-        .or_else(|| detect_active_antigravity_email_file_only(&default_gemini_dir()));
+        .or_else(|| detect_active_antigravity_email_silent(&default_gemini_dir()));
 
     for acc in &mut accounts {
         if acc.platform == PlatformKind::AntigravityDesktop {

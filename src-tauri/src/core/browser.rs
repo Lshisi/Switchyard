@@ -81,6 +81,7 @@ fn detect_private_browser() -> Option<PrivateBrowser> {
             &["BraveSoftware/Brave-Browser/Application/brave.exe"],
             "--incognito",
         ),
+        ("Arc", &["Arc/Application/Arc.exe"], "--incognito"),
         ("Firefox", &["Mozilla Firefox/firefox.exe"], "-private-window"),
         (
             "Chromium",

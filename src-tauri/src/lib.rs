@@ -99,6 +99,33 @@ pub fn run() {
                 });
             }
 
+            // Quietly hydrate active Antigravity Desktop identity on startup via official `agy login --status`
+            // so macOS & Windows tray tooltips/popovers reflect the live account without Keychain prompts.
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(email) =
+                        crate::adapters::antigravity::oauth::local_login_email().await
+                    {
+                        let canonical = email.as_deref().map(|s| s.trim().to_ascii_lowercase());
+                        let changed = handle
+                            .try_state::<AppState>()
+                            .and_then(|st| st.core.lock().ok().map(|mut guard| {
+                                if guard.active_antigravity_identity != canonical {
+                                    guard.active_antigravity_identity = canonical;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }))
+                            .unwrap_or(false);
+                        if changed {
+                            refresh_tray_menu(&handle);
+                        }
+                    }
+                });
+            }
+
             #[cfg(desktop)]
             {
                 if let Some(main_win) = app.get_webview_window("main") {

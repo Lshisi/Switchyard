@@ -106,7 +106,75 @@ pub fn create_running_pelican_record(
     }
 }
 
-/// Resolves the official Codex CLI executable (bundled inside Codex Desktop or on PATH).
+#[cfg(target_os = "windows")]
+fn find_windows_store_versioned_codex_cli() -> Option<PathBuf> {
+    let bin_root = dirs::data_local_dir()?.join("OpenAI").join("Codex").join("bin");
+    let mut versions: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(bin_root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let exe = entry.path().join("codex.exe");
+            let meta = std::fs::metadata(&exe).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, exe))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.into_iter().next().map(|(_, p)| p)
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_npm_native_codex_cli() -> Option<PathBuf> {
+    let mut npm_roots: Vec<PathBuf> = Vec::new();
+    if let Some(roaming) = dirs::config_dir() {
+        npm_roots.push(roaming.join("npm"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("codex.cmd").is_file() {
+                npm_roots.push(dir);
+            }
+        }
+    }
+    const ARCH_LAYOUTS: &[(&str, &str)] = &[
+        ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+    ];
+    for root in npm_roots {
+        let pkg = root.join("node_modules").join("@openai").join("codex");
+        for (pkg_name, triple) in ARCH_LAYOUTS {
+            let nested = pkg
+                .join("node_modules")
+                .join("@openai")
+                .join(pkg_name)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe");
+            if nested.is_file() {
+                return Some(nested);
+            }
+            let sibling = root
+                .join("node_modules")
+                .join("@openai")
+                .join(pkg_name)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the official Codex CLI executable (bundled inside Codex Desktop, Store versioned bin,
+/// npm native binary, or on PATH).
 /// Official-account Pelican benchmarks always run strictly through the official CLI binary
 /// in an isolated temporary `CODEX_HOME` instead of raw HTTP API calls.
 pub fn resolve_official_codex_cli() -> Option<PathBuf> {
@@ -128,24 +196,50 @@ pub fn resolve_official_codex_cli() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        let mut candidates = Vec::new();
         if let Some(local) = dirs::data_local_dir() {
-            let bundled = local
-                .join("Programs")
-                .join("Codex")
-                .join("resources")
-                .join("codex.exe");
-            if bundled.is_file() {
-                return Some(bundled);
+            candidates.push(
+                local
+                    .join("Programs")
+                    .join("Codex")
+                    .join("resources")
+                    .join("codex.exe"),
+            );
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(
+                PathBuf::from(pf)
+                    .join("Codex")
+                    .join("resources")
+                    .join("codex.exe"),
+            );
+        }
+        if let Some(hit) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(hit);
+        }
+        if let Some(hit) = find_windows_store_versioned_codex_cli() {
+            return Some(hit);
+        }
+        if let Some(hit) = find_windows_npm_native_codex_cli() {
+            return Some(hit);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        let names: &[&str] = if cfg!(windows) {
+            &["codex.exe", "codex.cmd"]
+        } else {
+            &["codex"]
+        };
+        for name in names {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths).find_map(|dir| {
-            let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-            let candidate = dir.join(name);
-            candidate.is_file().then_some(candidate)
-        })
-    })
+    None
 }
 
 /// Runs the Pelican-on-a-bicycle SVG benchmark against a Codex official OAuth account
@@ -222,7 +316,29 @@ async fn execute_official_codex_cli(
     );
 
     let started = Instant::now();
-    let mut cmd = Command::new(&codex_bin);
+    let mut cmd = {
+        #[cfg(target_os = "windows")]
+        {
+            let is_cmd_shim = codex_bin
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            let mut c = if is_cmd_shim {
+                let mut wrapper = Command::new("cmd.exe");
+                wrapper.arg("/C").arg(&codex_bin);
+                wrapper
+            } else {
+                Command::new(&codex_bin)
+            };
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new(&codex_bin)
+        }
+    };
     cmd.env("CODEX_HOME", &isolated_codex_home)
         .args([
             "exec",
