@@ -4,7 +4,7 @@ import {
   Download,
   KeyRound,
   Layers,
-  LogIn,
+  LogIn, LogOut,
   RefreshCw,
   Trash2,
   UserPlus,
@@ -25,10 +25,12 @@ interface Props {
   onRefreshOne: (acc: AccountSummary) => void;
   onOpenNotes: (acc: AccountSummary) => void;
   onCreateInstanceForAccount: (acc: AccountSummary) => void;
+  onLogout: (account: AccountSummary) => void;
   onDeleteAccount: (id: string, email: string) => void;
   onSwitchAccount: (acc: AccountSummary) => void;
 }
 
+/** 退出和删除独立展示，已退出账号只允许重新授权及维护资料。 */
 export function CodexAccountsTab({
   accounts,
   masked,
@@ -41,6 +43,7 @@ export function CodexAccountsTab({
   onRefreshOne,
   onOpenNotes,
   onCreateInstanceForAccount,
+  onLogout,
   onDeleteAccount,
   onSwitchAccount,
 }: Props) {
@@ -192,6 +195,18 @@ export function CodexAccountsTab({
                   >
                     <Layers size={13} />
                   </button>
+                  {acc.hasOauthCredential && (
+                    <button
+                      type="button"
+                      disabled={isRefreshing || isSwitching}
+                      className="mg-icon-btn"
+                      title="退出登录（保留账号）"
+                      aria-label="退出登录"
+                      onClick={() => onLogout(acc)}
+                    >
+                      <LogOut size={13} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="mg-icon-btn"
@@ -206,7 +221,7 @@ export function CodexAccountsTab({
                       className="mg-pill ml-0.5"
                       onClick={() => onOpenOAuth(acc.email)}
                     >
-                      {acc.requiresReauth ? "重新登录" : "官方授权"}
+                      {acc.requiresReauth ? "重新授权" : "官方授权"}
                     </button>
                   ) : (
                     <button
@@ -231,6 +246,8 @@ export function CodexAccountsTab({
                     <span style={{ color: "var(--muted)" }}>
                       正在刷新额度…
                     </span>
+                  ) : !acc.hasOauthCredential && acc.requiresReauth ? (
+                    <span style={{ color: "var(--muted)" }}>已退出登录 · 账号资料已保留</span>
                   ) : !acc.enabled ? (
                     <span style={{ color: "var(--muted)" }}>
                       已禁用 · 不参与自动刷新与预热

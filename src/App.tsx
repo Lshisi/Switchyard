@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ArrowUpCircle, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { api } from "./lib/api";
 import type {
@@ -16,6 +17,7 @@ import { SettingsView } from "./features/settings/SettingsView";
 import { AccountNotesModal } from "./components/AccountNotesModal";
 
 type MainView = "codex" | "antigravity" | "usage" | "settings";
+type WinControlKind = "minimize" | "maximize" | "close";
 
 export default function App() {
   const [view, setView] = useState<MainView>("codex");
@@ -29,6 +31,16 @@ export default function App() {
     null,
   );
   const [toast, setToast] = useState<string | null>(null);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [hoveredWinBtn, setHoveredWinBtn] = useState<WinControlKind | null>(
+    null,
+  );
+  const [activeWinBtn, setActiveWinBtn] = useState<WinControlKind | null>(null);
+
+  const clearWinBtnState = useCallback(() => {
+    setHoveredWinBtn(null);
+    setActiveWinBtn(null);
+  }, []);
 
   const notify = useCallback((msg: string) => {
     const clean = msg.replace(/^(参数无效|未找到目标记录|加密密库错误|配置文件异常):\s*/, "");
@@ -141,20 +153,122 @@ export default function App() {
   };
 
   const masked = data?.settings.hideAccountsMasked ?? false;
-  const isMac = data ? data.probe.os === "macos" : navigator.platform.toLowerCase().includes("mac");
+  const isMac = data
+    ? data.probe.os === "macos"
+    : navigator.platform.toLowerCase().includes("mac");
+  const isWindows = data
+    ? data.probe.os === "windows"
+    : navigator.platform.toLowerCase().includes("win") ||
+      navigator.userAgent.toLowerCase().includes("windows");
+
+  useEffect(() => {
+    if (!isWindows) return;
+    let disposed = false;
+    let unlistenResize: (() => void) | undefined;
+    let unlistenFocus: (() => void) | undefined;
+    const appWindow = getCurrentWindow();
+
+    const syncMaximized = () => {
+      appWindow
+        .isMaximized()
+        .then((val) => {
+          if (!disposed) setIsMaximized(val);
+        })
+        .catch(() => {});
+    };
+
+    const handlePointerUp = () => {
+      setActiveWinBtn(null);
+    };
+
+    syncMaximized();
+    void appWindow
+      .onResized(() => {
+        syncMaximized();
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenResize = fn;
+        }
+      })
+      .catch(() => {});
+
+    void appWindow
+      .onFocusChanged(() => {
+        clearWinBtnState();
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenFocus = fn;
+        }
+      })
+      .catch(() => {});
+
+    window.addEventListener("blur", clearWinBtnState);
+    window.addEventListener("pointerup", handlePointerUp);
+    document.addEventListener("visibilitychange", clearWinBtnState);
+
+    return () => {
+      disposed = true;
+      unlistenResize?.();
+      unlistenFocus?.();
+      window.removeEventListener("blur", clearWinBtnState);
+      window.removeEventListener("pointerup", handlePointerUp);
+      document.removeEventListener("visibilitychange", clearWinBtnState);
+    };
+  }, [isWindows, clearWinBtnState]);
+
+  const runAfterWinBtnClear = useCallback(
+    (el: HTMLButtonElement, action: () => Promise<void>) => {
+      clearWinBtnState();
+      el.blur();
+      // Let WebView2 commit & swap one clean frame before OS hide/minimize freezes the surface.
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          void action();
+        });
+      });
+    },
+    [clearWinBtnState],
+  );
+
+  const winBtnClass = (kind: WinControlKind, extra = "") =>
+    [
+      "mg-win-btn",
+      extra,
+      hoveredWinBtn === kind ? "is-hovered" : "",
+      activeWinBtn === kind ? "is-active" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+  const winBtnPointerProps = (kind: WinControlKind) => ({
+    tabIndex: -1,
+    onPointerEnter: () => setHoveredWinBtn(kind),
+    onPointerLeave: () => {
+      setHoveredWinBtn((cur) => (cur === kind ? null : cur));
+      setActiveWinBtn((cur) => (cur === kind ? null : cur));
+    },
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.button === 0) setActiveWinBtn(kind);
+    },
+    onPointerUp: () => setActiveWinBtn(null),
+    onPointerCancel: clearWinBtnState,
+  });
 
   return (
     <div className="h-screen flex flex-col overflow-hidden select-none">
       <header
-        data-tauri-drag-region
-        className={`mg-topbar shrink-0 z-30 h-[38px] pr-5 flex items-center justify-between relative ${
-          isMac ? "pl-[86px]" : "pl-5"
-        }`}
+        data-tauri-drag-region="deep"
+        className={`mg-topbar shrink-0 z-30 h-[38px] flex items-center justify-between gap-2 relative ${
+          isMac ? "pl-[86px] pr-5" : isWindows ? "pl-3.5 pr-0" : "pl-5 pr-5"
+        } ${isWindows && !isMaximized ? "mg-topbar-win" : ""}`}
       >
-        <div
-          data-tauri-drag-region
-          className="flex items-center gap-1.5 shrink-0"
-        >
+        <div className="flex items-center gap-1.5 shrink-0">
           <svg
             className="w-3.5 h-3.5 shrink-0 pointer-events-none"
             viewBox="0 0 24 24"
@@ -175,7 +289,14 @@ export default function App() {
           </span>
         </div>
 
-        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+        <div
+          data-tauri-drag-region="false"
+          className={
+            isWindows
+              ? "min-[680px]:absolute min-[680px]:left-1/2 min-[680px]:top-1/2 min-[680px]:-translate-x-1/2 min-[680px]:-translate-y-1/2"
+              : "absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+          }
+        >
           <SegmentedControl
             variant="ghost"
             value={view}
@@ -189,82 +310,179 @@ export default function App() {
           />
         </div>
 
-        <div className="flex items-center gap-0.5 shrink-0 -mr-1">
-          {updateInfo?.hasUpdate && (
+        <div
+          data-tauri-drag-region="false"
+          className={`flex items-center shrink-0 h-full ${isWindows ? "" : "gap-0.5 -mr-1"}`}
+        >
+          <div className="flex items-center gap-0.5">
+            {updateInfo?.hasUpdate && (
+              <button
+                type="button"
+                className="mg-pill font-mono-num mr-1"
+                style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                title={`发现新版本 v${updateInfo.latestVersion}，点击查看更新`}
+                onClick={() => setView("settings")}
+              >
+                <ArrowUpCircle size={12} />
+                v{updateInfo.latestVersion}
+              </button>
+            )}
             <button
               type="button"
-              className="mg-pill font-mono-num mr-1"
-              style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-              title={`发现新版本 v${updateInfo.latestVersion}，点击查看更新`}
-              onClick={() => setView("settings")}
+              className={`mg-icon-btn ${masked ? "on" : ""}`}
+              title={masked ? "关闭隐私打码" : "隐藏账号信息"}
+              aria-pressed={masked}
+              onClick={() => {
+                void handleUpdateSettings({ hideAccountsMasked: !masked });
+                notify(!masked ? "已开启隐私打码" : "已关闭隐私打码");
+              }}
             >
-              <ArrowUpCircle size={12} />
-              v{updateInfo.latestVersion}
+              {masked ? <EyeOff size={15} /> : <Eye size={15} />}
             </button>
-          )}
-          <button
-            type="button"
-            className={`mg-icon-btn ${masked ? "on" : ""}`}
-            title={masked ? "关闭隐私打码" : "隐藏账号信息"}
-            aria-pressed={masked}
-            onClick={() => {
-              void handleUpdateSettings({ hideAccountsMasked: !masked });
-              notify(!masked ? "已开启隐私打码" : "已关闭隐私打码");
-            }}
-          >
-            {masked ? <EyeOff size={15} /> : <Eye size={15} />}
-          </button>
-          <button
-            type="button"
-            className="mg-icon-btn"
-            title={view === "usage" ? "刷新用量统计" : "刷新额度"}
-            onClick={async () => {
-              if (view === "usage") {
-                setUsageRefreshTick((n) => n + 1);
-                notify("已刷新本地用量统计");
-                return;
-              }
-              setRefreshing(true);
-              try {
-                if (view === "antigravity" && data) {
-                  const agyTargets = data.accounts.filter(
-                    (a) =>
-                      a.platform === "antigravity_desktop" &&
-                      a.enabled &&
-                      a.hasOauthCredential,
-                  );
-                  const results = await Promise.allSettled(
-                    agyTargets.map((acc) => api.refreshAntigravityQuota(acc.id)),
-                  );
-                  await loadAll(false);
-                  const okCount = results.filter(
-                    (r) => r.status === "fulfilled",
-                  ).length;
-                  const firstErr = results.find(
-                    (r): r is PromiseRejectedResult => r.status === "rejected",
-                  );
-                  if (okCount === 0 && firstErr) {
-                    notify(String(firstErr.reason));
-                  } else {
-                    notify(`已刷新 ${okCount}/${agyTargets.length} 个 Antigravity 账号额度`);
-                  }
-                } else {
-                  await api.refreshCodexQuota();
-                  await loadAll(false);
-                  notify("已刷新额度");
+            <button
+              type="button"
+              className="mg-icon-btn"
+              title={view === "usage" ? "刷新用量统计" : "刷新额度"}
+              onClick={async () => {
+                if (view === "usage") {
+                  setUsageRefreshTick((n) => n + 1);
+                  notify("已刷新本地用量统计");
+                  return;
                 }
-              } catch (err) {
-                notify(`刷新失败: ${String(err)}`);
-              } finally {
-                setRefreshing(false);
-              }
-            }}
-          >
-            <RefreshCw
-              size={14}
-              className={refreshing ? "animate-spin" : ""}
-            />
-          </button>
+                setRefreshing(true);
+                try {
+                  if (view === "antigravity" && data) {
+                    const agyTargets = data.accounts.filter(
+                      (a) =>
+                        a.platform === "antigravity_desktop" &&
+                        a.enabled &&
+                        a.hasOauthCredential,
+                    );
+                    const results = await Promise.allSettled(
+                      agyTargets.map((acc) => api.refreshAntigravityQuota(acc.id)),
+                    );
+                    await loadAll(false);
+                    const okCount = results.filter(
+                      (r) => r.status === "fulfilled",
+                    ).length;
+                    const firstErr = results.find(
+                      (r): r is PromiseRejectedResult => r.status === "rejected",
+                    );
+                    if (okCount === 0 && firstErr) {
+                      notify(String(firstErr.reason));
+                    } else {
+                      notify(`已刷新 ${okCount}/${agyTargets.length} 个 Antigravity 账号额度`);
+                    }
+                  } else {
+                    await api.refreshCodexQuota();
+                    await loadAll(false);
+                    notify("已刷新额度");
+                  }
+                } catch (err) {
+                  notify(`刷新失败: ${String(err)}`);
+                } finally {
+                  setRefreshing(false);
+                }
+              }}
+            >
+              <RefreshCw
+                size={14}
+                className={refreshing ? "animate-spin" : ""}
+              />
+            </button>
+          </div>
+
+          {isWindows && (
+            <>
+              <span
+                aria-hidden="true"
+                className="w-px h-3.5 mx-1.5 shrink-0"
+                style={{ background: "var(--line)" }}
+              />
+              <div className="flex items-center h-full">
+                <button
+                  type="button"
+                  className={winBtnClass("minimize")}
+                  title="最小化"
+                  aria-label="最小化"
+                  {...winBtnPointerProps("minimize")}
+                  onClick={(e) =>
+                    runAfterWinBtnClear(e.currentTarget, () =>
+                      getCurrentWindow().minimize(),
+                    )
+                  }
+                >
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                    <path d="M1 5h8" stroke="currentColor" strokeWidth="1.1" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className={winBtnClass("maximize")}
+                  title={isMaximized ? "还原" : "最大化"}
+                  aria-label={isMaximized ? "还原" : "最大化"}
+                  {...winBtnPointerProps("maximize")}
+                  onClick={(e) => {
+                    clearWinBtnState();
+                    e.currentTarget.blur();
+                    void getCurrentWindow().toggleMaximize();
+                  }}
+                >
+                  {isMaximized ? (
+                    <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                      <path
+                        d="M3.2 3.2V1.6h5.2v5.2H6.8"
+                        stroke="currentColor"
+                        strokeWidth="1.05"
+                      />
+                      <rect
+                        x="1.5"
+                        y="3.2"
+                        width="5.3"
+                        height="5.3"
+                        rx="0.4"
+                        stroke="currentColor"
+                        strokeWidth="1.05"
+                      />
+                    </svg>
+                  ) : (
+                    <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                      <rect
+                        x="1.5"
+                        y="1.5"
+                        width="7"
+                        height="7"
+                        rx="0.5"
+                        stroke="currentColor"
+                        strokeWidth="1.05"
+                      />
+                    </svg>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={winBtnClass("close", "mg-win-btn-close")}
+                  title="关闭"
+                  aria-label="关闭"
+                  {...winBtnPointerProps("close")}
+                  onClick={(e) =>
+                    runAfterWinBtnClear(e.currentTarget, () =>
+                      getCurrentWindow().close(),
+                    )
+                  }
+                >
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                    <path
+                      d="M1.5 1.5 8.5 8.5M8.5 1.5 1.5 8.5"
+                      stroke="currentColor"
+                      strokeWidth="1.15"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 

@@ -480,6 +480,7 @@ impl Database {
         Ok(rows > 0)
     }
 
+    /// 仅为仍绑定凭据的账号保存额度。
     pub fn save_codex_quota_snapshots(
         &self,
         account_id: &str,
@@ -488,15 +489,18 @@ impl Database {
         extra_groups: &[QuotaGroupSummary],
         collected_at: &str,
     ) -> AppResult<()> {
-        self.conn.execute(
+        // 已退出时丢弃迟到的额度结果，避免清掉重新授权提示。
+        if self.conn.execute(
             "UPDATE accounts
              SET plan_type = COALESCE(?1, plan_type),
                  requires_reauth = 0,
                  reauth_reason = NULL,
                  last_checked_at = ?2
-             WHERE id = ?3",
+             WHERE id = ?3 AND credential_ref IS NOT NULL",
             params![plan_type, collected_at, account_id],
-        )?;
+        )? == 0 {
+            return Ok(());
+        }
 
         self.conn.execute(
             "DELETE FROM quota_snapshots WHERE account_id = ?1",
@@ -764,6 +768,27 @@ impl Database {
         if updated == 0 {
             return Err(AppError::NotFound(format!("账号 {account_id}")));
         }
+        Ok(())
+    }
+
+    /// 只解除 OAuth 绑定，保留账号、启用设置和独立的密码及备注。密库删除失败时回滚。
+    pub fn logout_account(
+        &self,
+        account_id: &str,
+        delete_credential: impl FnOnce(&str) -> AppResult<()>,
+    ) -> AppResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (_, credential) = self.get_account_credential_meta(account_id)?;
+        if let Some(reference) = credential {
+            tx.execute(
+                "UPDATE accounts SET credential_ref = NULL, token_generation = token_generation + 1,
+                 requires_reauth = 1, reauth_reason = '已退出登录，请重新授权', last_checked_at = NULL
+                 WHERE id = ?1",
+                params![account_id],
+            )?;
+            delete_credential(&reference)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1941,6 +1966,37 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 两个平台同邮箱互不影响，退出保留备注，旧刷新不能复活授权，重新授权沿用原账号。
+    #[test]
+    fn logout_account_preserves_notes_and_rejects_stale_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+        let vault = crate::core::vault::LocalVault::open(dir.path(), false).unwrap();
+        for platform in [PlatformKind::Codex, PlatformKind::AntigravityDesktop] {
+            let (acc, key) = db.upsert_oauth_account(platform.clone(), "dev@example.com", None).unwrap();
+            let (_, note) = db.get_account_note_meta(&acc.id).unwrap();
+            db.update_account_note_summary(&acc.id, Some("保留"), &note, true, true, true).unwrap();
+            vault.seal(&note, "notes", &"fixture").unwrap();
+            vault.seal(&key, "oauth", &"fixture").unwrap();
+            db.set_account_enabled(&acc.id, false).unwrap();
+            assert!(db.logout_account(&acc.id, |_| Err(AppError::InvalidInput("失败".into()))).is_err());
+            assert!(db.get_account_credential_meta(&acc.id).unwrap().1.is_some());
+            db.logout_account(&acc.id, |r| vault.delete(r)).unwrap();
+            assert!(vault.unseal::<String>(&key, "oauth").unwrap().is_none());
+            assert!(vault.unseal::<String>(&note, "notes").unwrap().is_some());
+            assert!(!db.bump_token_generation_if_current(&acc.id, acc.token_generation, None).unwrap());
+            db.save_codex_quota_snapshots(&acc.id, None, &[], &[], "test").unwrap();
+            let (out, reference) = db.get_account_credential_meta(&acc.id).unwrap();
+            assert!(reference.is_none() && out.requires_reauth && !out.enabled);
+            assert!(out.has_password && out.has_2fa && out.has_sensitive_note);
+            assert_eq!(out.note.as_deref(), Some("保留"));
+            let (again, _) = db.upsert_oauth_account(platform, "dev@example.com", None).unwrap();
+            assert_eq!(again.id, acc.id);
+            assert!(again.has_oauth_credential && !again.requires_reauth);
+        }
+        assert_eq!(db.list_accounts().unwrap().len(), 2);
+    }
 
     #[test]
     fn db_should_prevent_duplicate_accounts_on_same_platform() {

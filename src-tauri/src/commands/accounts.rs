@@ -92,6 +92,26 @@ pub fn set_account_enabled(
     Ok(accounts)
 }
 
+/// 退出 Switchyard 中指定账号的登录，保留独立客户端会话和账号资料。
+#[tauri::command]
+pub fn logout_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> AppResult<Vec<AccountSummary>> {
+    let accounts = {
+        let guard = lock_state(&state)?;
+        guard.db.logout_account(&account_id, |key| guard.vault.delete(key))?;
+        let _ = guard.db.append_log("account", &account_id, "logout_account", "ok", None);
+        decorate_accounts_with_agy(
+            guard.db.list_accounts()?,
+            guard.active_antigravity_identity.as_deref(),
+        ).0
+    };
+    crate::refresh_tray_menu(&app);
+    Ok(accounts)
+}
+
 #[tauri::command]
 pub fn delete_account(
     app: AppHandle,
@@ -115,8 +135,7 @@ pub fn delete_account(
     Ok(())
 }
 
-/// Discovers the currently signed-in local Codex official account from `~/.codex/auth.json`
-/// (or macOS Codex Keychain), seals credentials into LocalVault, and fetches initial real quota.
+/// 手动导入用户当前已登录的桌面端账号。
 #[tauri::command]
 pub async fn discover_local_codex_account(
     app: AppHandle,
@@ -312,6 +331,15 @@ pub async fn discover_local_antigravity_account(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<AccountSummary>> {
+    import_antigravity_account(app, state, None).await
+}
+
+/// 官方授权后的导入必须匹配刚验证过的账号，防止读到旧的本机身份。
+pub(super) async fn import_antigravity_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_email: Option<&str>,
+) -> AppResult<Vec<AccountSummary>> {
     let gemini_dir = default_gemini_dir();
     let (route, raw_secret) = read_native_credential(&gemini_dir)?.ok_or_else(|| {
         AppError::NotFound(
@@ -319,9 +347,10 @@ pub async fn discover_local_antigravity_account(
         )
     })?;
     let mut blob = parse_antigravity_blob(&raw_secret, route.unified)?;
+    crate::adapters::antigravity::oauth::verify_expected_email(expected_email, &blob.email)?;
     let canonical = blob.email.trim().to_ascii_lowercase();
 
-    let (account_id, cred_ref, app_data_dir) = {
+    let (account_id, generation, cred_ref, app_data_dir) = {
         let mut guard = lock_state(&state)?;
         let (summary, cred_ref) = guard.db.upsert_oauth_account(
             PlatformKind::AntigravityDesktop,
@@ -339,22 +368,23 @@ pub async fn discover_local_antigravity_account(
             "ok",
             None,
         );
-        (summary.id, cred_ref, guard.app_data_dir.clone())
+        (summary.id, summary.token_generation, cred_ref, guard.app_data_dir.clone())
     };
 
     if let Ok(outcome) = fetch_antigravity_quota_via_cli(&app_data_dir, &mut blob).await {
         if let Ok(guard) = lock_state(&state) {
+            // 导入后若已退出或重新授权，不能写回旧凭据。
+            if !guard.db.bump_token_generation_if_current(
+                &account_id, generation, outcome.subscription_tier.as_deref(),
+            )? {
+                return Ok(decorate_accounts_with_agy(
+                    guard.db.list_accounts()?, guard.active_antigravity_identity.as_deref(),
+                ).0);
+            }
             if outcome.token_refreshed {
                 let _ = guard
                     .vault
                     .seal(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND, &blob);
-            }
-            if let Some(ref tier) = outcome.subscription_tier {
-                let _ = guard.db.upsert_oauth_account(
-                    PlatformKind::AntigravityDesktop,
-                    &blob.email,
-                    Some(tier.as_str()),
-                );
             }
             let _ = guard
                 .db
@@ -374,15 +404,16 @@ pub async fn discover_local_antigravity_account(
     Ok(accounts)
 }
 
+/// 只把额度和更新后的凭据写回发起查询的那次授权。
 #[tauri::command]
 pub async fn refresh_antigravity_quota(
     app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
 ) -> AppResult<Vec<AccountSummary>> {
-    let (cred_ref, mut blob, app_data_dir) = {
+    let (generation, cred_ref, mut blob, app_data_dir) = {
         let guard = lock_state(&state)?;
-        let (_, cred_ref) = guard.db.get_account_credential_meta(&account_id)?;
+        let (account, cred_ref) = guard.db.get_account_credential_meta(&account_id)?;
         let cred_ref = cred_ref.ok_or_else(|| {
             AppError::InvalidInput("该账号尚未绑定 Antigravity 官方凭据，请先通过官方登录或导入本机保存凭据".to_owned())
         })?;
@@ -390,24 +421,22 @@ pub async fn refresh_antigravity_quota(
             .vault
             .unseal::<AntigravityCredentialBlob>(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND)?
             .ok_or_else(|| AppError::InvalidInput("密库中未找到 Antigravity 凭据".to_owned()))?;
-        (cred_ref, blob, guard.app_data_dir.clone())
+        (account.token_generation, cred_ref, blob, guard.app_data_dir.clone())
     };
 
     let outcome = fetch_antigravity_quota_via_cli(&app_data_dir, &mut blob).await?;
 
     let accounts = {
         let guard = lock_state(&state)?;
+        if !guard.db.bump_token_generation_if_current(
+            &account_id, generation, outcome.subscription_tier.as_deref(),
+        )? {
+            return Err(AppError::InvalidInput("登录状态已变化，已忽略旧额度".into()));
+        }
         if outcome.token_refreshed {
             guard
                 .vault
                 .seal(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND, &blob)?;
-        }
-        if let Some(ref tier) = outcome.subscription_tier {
-            let _ = guard.db.upsert_oauth_account(
-                PlatformKind::AntigravityDesktop,
-                &blob.email,
-                Some(tier.as_str()),
-            );
         }
         guard
             .db

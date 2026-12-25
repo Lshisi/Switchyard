@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::adapters::antigravity::credential::ANTIGRAVITY_VAULT_CREDENTIAL_KIND;
 use crate::adapters::antigravity::oauth::{
     finish_antigravity_oauth_session, prepare_antigravity_oauth_session, session_ttl,
-    verify_expected_email, PreparedOAuthFlow,
+    local_login_email, verify_expected_email, LoginResult, PreparedOAuthFlow,
 };
 use crate::adapters::codex::auth_store::CODEX_VAULT_CREDENTIAL_KIND;
 use crate::adapters::codex::oauth::{complete_pkce_oauth_login, prepare_pkce_oauth_login};
@@ -129,13 +129,21 @@ pub fn cancel_codex_oauth_login(state: State<'_, AppState>, flow_id: Option<Stri
     state.pending_oauth.cancel(flow_id.as_deref());
 }
 
+/// 桌面端页面只使用本机官方状态，不能从额度或上次切换结果推断。
+#[tauri::command]
+pub async fn antigravity_local_login_email() -> AppResult<Option<String>> {
+    local_login_email().await
+}
+
+/// 由官方登录状态决定授权环境，回调阶段不允许更换目标。
 #[tauri::command]
 pub async fn prepare_antigravity_oauth_login(
     app: AppHandle,
     state: State<'_, AppState>,
     expected_email: Option<String>,
+    manual: bool,
 ) -> AppResult<PreparedOAuthFlow> {
-    let (flow_id, session) = prepare_antigravity_oauth_session(expected_email).await?;
+    let (flow_id, session) = prepare_antigravity_oauth_session(expected_email, manual).await?;
     let auth_url = session.auth_url.clone();
     let expected = session.expected_email.clone();
     state.pending_agy_oauth.insert(flow_id.clone(), session);
@@ -157,18 +165,27 @@ pub async fn prepare_antigravity_oauth_login(
     })
 }
 
+/// 统一登录后复用本机导入，邮箱必须与本次官方回调一致。
 #[tauri::command]
 pub async fn submit_antigravity_oauth_callback(
     app: AppHandle,
     state: State<'_, AppState>,
     flow_id: String,
-    callback_input: String,
+    callback_input: Option<String>,
 ) -> AppResult<Vec<AccountSummary>> {
-    let session = state.pending_agy_oauth.take(&flow_id).ok_or_else(|| {
-        AppError::InvalidInput("当前 Antigravity 登录会话已过期或已取消，请重新发起登录".to_owned())
-    })?;
-
-    let blob = finish_antigravity_oauth_session(session, &callback_input).await?;
+    let session = if callback_input.is_some() {
+        state.pending_agy_oauth.take(&flow_id).ok_or_else(|| {
+            AppError::InvalidInput("当前登录会话已过期或已取消，请重新登录".to_owned())
+        })?
+    } else {
+        state.pending_agy_oauth.wait_for_callback(&flow_id).await?
+    };
+    let blob = match finish_antigravity_oauth_session(session, callback_input.as_deref()).await? {
+        LoginResult::Isolated(blob) => blob,
+        LoginResult::Desktop(email) => {
+            return super::accounts::import_antigravity_account(app, state, Some(&email)).await;
+        }
+    };
     let account_id = {
         let guard = lock_state(&state)?;
         let (summary, cred_ref) =

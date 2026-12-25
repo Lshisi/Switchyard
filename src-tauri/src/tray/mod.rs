@@ -15,7 +15,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     PhysicalPosition, Rect,
 };
-#[cfg(all(desktop, not(target_os = "macos")))]
+#[cfg(target_os = "windows")]
 use tauri::LogicalSize;
 
 use crate::adapters::antigravity::credential::{
@@ -39,16 +39,23 @@ pub const TRAY_POPOVER_LABEL: &str = "tray_popover";
 #[cfg(target_os = "macos")]
 pub const TRAY_POPOVER_WIDTH: f64 = 260.0;
 #[cfg(not(target_os = "macos"))]
-pub const TRAY_POPOVER_WIDTH: f64 = 280.0;
+pub(crate) const TRAY_POPOVER_PAD_X: f64 = 18.0;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const TRAY_POPOVER_PAD_TOP: f64 = 14.0;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const TRAY_POPOVER_PAD_BOTTOM: f64 = 22.0;
+#[cfg(not(target_os = "macos"))]
+pub const TRAY_POPOVER_WIDTH: f64 = 260.0 + TRAY_POPOVER_PAD_X * 2.0;
 
 #[cfg(target_os = "macos")]
 pub(crate) const TRAY_POPOVER_MIN_HEIGHT: f64 = 150.0;
 #[cfg(target_os = "macos")]
 const TRAY_POPOVER_MAX_HEIGHT: f64 = 360.0;
 #[cfg(not(target_os = "macos"))]
-pub(crate) const TRAY_POPOVER_MIN_HEIGHT: f64 = 170.0;
+pub(crate) const TRAY_POPOVER_MIN_HEIGHT: f64 =
+    150.0 + TRAY_POPOVER_PAD_TOP + TRAY_POPOVER_PAD_BOTTOM;
 #[cfg(not(target_os = "macos"))]
-const TRAY_POPOVER_MAX_HEIGHT: f64 = 380.0;
+const TRAY_POPOVER_MAX_HEIGHT: f64 = 360.0 + TRAY_POPOVER_PAD_TOP + TRAY_POPOVER_PAD_BOTTOM;
 
 #[cfg(desktop)]
 static TRAY_REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -109,9 +116,7 @@ pub fn resize_tray_popover_window(app: &tauri::AppHandle, height: f64) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if let Some(win) = app.get_webview_window(TRAY_POPOVER_LABEL) {
-            let _ = win.set_size(LogicalSize::new(TRAY_POPOVER_WIDTH, clamped_h));
-        }
+        desktop::resize_popover_anchored(app, TRAY_POPOVER_WIDTH, clamped_h);
     }
 }
 
@@ -130,7 +135,10 @@ fn configure_tray_popover_window(app: &tauri::AppHandle) {
     #[cfg(target_os = "windows")]
     {
         let _ = win.set_shadow(false);
-        let _ = win.set_size(LogicalSize::new(TRAY_POPOVER_WIDTH, 260.0));
+        let _ = win.set_size(LogicalSize::new(
+            TRAY_POPOVER_WIDTH,
+            240.0 + TRAY_POPOVER_PAD_TOP + TRAY_POPOVER_PAD_BOTTOM,
+        ));
         if let Ok(hwnd) = win.hwnd() {
             use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
             const DWMWA_WINDOW_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);

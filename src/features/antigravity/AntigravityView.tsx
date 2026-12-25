@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Download, ExternalLink, LogIn, Plus, UserPlus } from "lucide-react";
 import { EmptyState } from "../../components/EmptyState";
 import { api } from "../../lib/api";
@@ -20,6 +20,7 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
+/** 本机身份以官方状态为准，独立账号的额度和授权不代表桌面端已登录。 */
 export function AntigravityView({
   accounts,
   masked,
@@ -40,6 +41,28 @@ export function AntigravityView({
   const [refreshingIds, setRefreshingIds] = useState<Set<string>>(
     () => new Set(),
   );
+
+  const [localEmail, setLocalEmail] = useState<string | null>();
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [statusAttempt, setStatusAttempt] = useState(0);
+
+  // 切回窗口或完成授权、切换后重新查询，丢弃旧请求的结果。
+  useEffect(() => {
+    let current = true;
+    setLocalEmail(undefined);
+    setStatusFailed(false);
+    if (oauthModal.open || switchingId) return;
+    void api.antigravityLocalLoginEmail().then(
+      (email) => { if (current) setLocalEmail(email); },
+      () => { if (current) setStatusFailed(true); },
+    );
+    const refresh = () => setStatusAttempt((n) => n + 1);
+    window.addEventListener("focus", refresh);
+    return () => {
+      current = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [oauthModal.open, switchingId, statusAttempt]);
 
   const agyAccounts = accounts.filter(
     (a) => a.platform === "antigravity_desktop",
@@ -73,45 +96,41 @@ export function AntigravityView({
     }
   };
 
+  // 当前账号直接打开客户端，其他账号沿用切换流程并核对官方返回的邮箱。
   const handleSwitch = async (acc: AccountSummary) => {
+    if (switchingId) return;
     if (!acc.hasOauthCredential) {
-      if (acc.isActive) {
-        await handleDiscoverLocal();
-      } else {
-        setOauthModal({ open: true, expectedEmail: acc.email });
-      }
+      if (acc.isActive) await handleDiscoverLocal();
+      else setOauthModal({ open: true, expectedEmail: acc.email });
       return;
     }
     setSwitchingId(acc.id);
     try {
-      const res = await api.switchAntigravityAccount(acc.id, false);
+      const matches = (email: string | null) =>
+        email?.trim().toLowerCase() === acc.email.trim().toLowerCase();
+      if (matches(await api.antigravityLocalLoginEmail())) {
+        await handleLaunchDesktop();
+        return;
+      }
+      const res = await api.switchAntigravityAccount(acc.id, false).catch((err) => {
+        if (!String(err).includes("活跃对话")) throw err;
+        if (!window.confirm("Antigravity 正在进行对话，仍要重启桌面端并切换账号吗？")) return null;
+        return api.switchAntigravityAccount(acc.id, true);
+      });
+      if (!res) return;
       onAccountsChange(res.accounts);
       onBackupsChange(res.backups);
       onRefreshLogs();
-      onNotify(`已切至 ${maskEmail(acc.email, masked)} · ${res.reload.message}`);
-    } catch (err) {
-      const msg = String(err);
-      if (msg.includes("活跃对话")) {
-        const confirmed = window.confirm(
-          "检测到 Antigravity 桌面端刚刚有活跃对话，是否仍强制重启桌面端完成切号？",
-        );
-        if (confirmed) {
-          try {
-            const res = await api.switchAntigravityAccount(acc.id, true);
-            onAccountsChange(res.accounts);
-            onBackupsChange(res.backups);
-            onRefreshLogs();
-            onNotify(
-              `已切至 ${maskEmail(acc.email, masked)} · ${res.reload.message}`,
-            );
-            return;
-          } catch (retryErr) {
-            onNotify(String(retryErr));
-            return;
-          }
-        }
+      if (res.reload.needsManualRestart) {
+        onNotify(res.reload.message);
+        return;
       }
-      onNotify(msg);
+      const email = await api.antigravityLocalLoginEmail();
+      onNotify(matches(email)
+        ? `已确认本机登录账号为 ${maskEmail(acc.email, masked)}`
+        : "桌面端已启动，但官方 agy 未确认目标账号登录。请检查客户端登录状态。");
+    } catch (err) {
+      onNotify(String(err));
     } finally {
       setSwitchingId(null);
     }
@@ -119,7 +138,7 @@ export function AntigravityView({
 
   const handleRefreshQuota = async (acc: AccountSummary) => {
     if (!acc.hasOauthCredential) {
-      onNotify("请先通过「官方登录」或「导入本机」保存登录态后再刷新额度");
+      onNotify("请先通过「官方授权」或「导入本机」保存登录态后再刷新额度");
       return;
     }
     setRefreshingIds((prev) => {
@@ -142,6 +161,7 @@ export function AntigravityView({
     }
   };
 
+  // 仅启动现有桌面端，不触发重复授权或强制重启。
   const handleLaunchDesktop = async () => {
     try {
       await api.openAntigravityDesktop();
@@ -169,6 +189,19 @@ export function AntigravityView({
     } catch (err) {
       onNotify(String(err));
       throw err;
+    }
+  };
+
+  // 退出只移除 Switchyard 保存的授权，保留账号和独立客户端会话。
+  const handleLogout = async (acc: AccountSummary) => {
+    const email = maskEmail(acc.email, masked);
+    if (!window.confirm(`退出 ${email} 在 Switchyard 中的登录？\n账号、密码、2FA 和备注会保留，官方客户端不受影响。`)) return;
+    try {
+      onAccountsChange(await api.logoutAccount(acc.id));
+      onRefreshLogs();
+      onNotify(`${email} 已退出登录，可随时重新授权`);
+    } catch (err) {
+      onNotify(String(err));
     }
   };
 
@@ -210,7 +243,7 @@ export function AntigravityView({
             onClick={() => setOauthModal({ open: true, expectedEmail: null })}
           >
             <LogIn size={13} />
-            官方登录
+            官方授权
           </button>
           <button
             type="button"
@@ -226,11 +259,17 @@ export function AntigravityView({
       <AgyCliInstallBanner
         onNotify={onNotify}
         onInstalled={() => {
+          setStatusAttempt((n) => n + 1);
           onRefreshLogs();
           onRefreshAll?.();
         }}
       />
 
+      {statusFailed && (
+        <button className="mg-pill self-start" onClick={() => setStatusAttempt((n) => n + 1)}>
+          无法确认本机登录状态，点击重试
+        </button>
+      )}
       <div
         className={`mg-group ${
           agyAccounts.length === 0 ? "flex-1 flex flex-col" : ""
@@ -251,7 +290,7 @@ export function AntigravityView({
                   }
                 >
                   <LogIn size={13} />
-                  官方登录
+                  官方授权
                 </button>
                 <button
                   type="button"
@@ -277,7 +316,7 @@ export function AntigravityView({
           agyAccounts.map((acc) => (
             <AntigravityAccountRow
               key={acc.id}
-              account={acc}
+              account={{ ...acc, isActive: !!localEmail && localEmail.toLowerCase() === acc.email.trim().toLowerCase() }}
               masked={masked}
               isSwitching={switchingId === acc.id}
               isRefreshing={refreshingIds.has(acc.id)}
@@ -285,6 +324,7 @@ export function AntigravityView({
               onToggleEnabled={handleToggleEnabled}
               onRefreshQuota={handleRefreshQuota}
               onOpenNotes={onOpenNotes}
+              onLogout={handleLogout}
               onDelete={handleDelete}
               onSwitch={handleSwitch}
               onDiscoverLocal={handleDiscoverLocal}
@@ -313,8 +353,8 @@ export function AntigravityView({
           onRefreshLogs();
           onNotify(
             email
-              ? `已完成 ${maskEmail(email, masked)} 的 Antigravity 官方授权`
-              : "已完成 Antigravity 官方账号登录并校验",
+              ? `已完成 ${maskEmail(email, masked)} 的官方授权`
+              : "已完成官方授权，可点击「切换」打开桌面端",
           );
         }}
         onNotify={onNotify}

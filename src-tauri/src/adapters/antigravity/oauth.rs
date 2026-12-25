@@ -1,9 +1,6 @@
 //! Official Google Antigravity (`agy`) unified OAuth login & verification flow.
 //!
-//! Runs `agy login --no-browser` inside a private isolated `HOME` (never auto-opening
-//! the system browser and never touching the live desktop Keychain), verifies the
-//! resulting token expiry, JWT `email_verified` claim, and live `agy login --status`
-//! identity before sealing credentials into Switchyard's LocalVault.
+//! 首次官方授权使用本机统一登录，已有会话时在临时目录中添加账号。
 
 use std::collections::HashMap;
 use std::fs;
@@ -55,6 +52,7 @@ pub struct AntigravityOAuthSession {
     pub auth_url: String,
     pub expected_email: Option<String>,
     binary: PathBuf,
+    desktop: bool,
     process: Option<(Child, tempfile::TempDir)>,
     stderr: tokio::task::JoinHandle<io::Result<Vec<u8>>>,
 }
@@ -68,7 +66,7 @@ impl Drop for AntigravityOAuthSession {
     }
 }
 
-/// Manages active isolated `agy login --no-browser` sessions by `flow_id`.
+/// Manages active isolated `agy login` sessions by `flow_id`.
 #[derive(Default)]
 pub struct PendingAntigravityOAuth {
     sessions: Mutex<HashMap<String, AntigravityOAuthSession>>,
@@ -91,6 +89,25 @@ impl PendingAntigravityOAuth {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.remove(flow_id)
+    }
+
+    /// 官方进程等待回调时仍可被取消或超时清理，锁只覆盖单次状态查询。
+    pub async fn wait_for_callback(&self, flow_id: &str) -> AppResult<AntigravityOAuthSession> {
+        loop {
+            {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let (child, _) = sessions
+                    .get_mut(flow_id)
+                    .and_then(|session| session.process.as_mut())
+                    .ok_or_else(|| AppError::InvalidInput("登录已取消或过期，请重新登录".to_owned()))?;
+                if child.try_wait()?.is_some() {
+                    return sessions.remove(flow_id).ok_or_else(|| {
+                        AppError::InvalidInput("登录会话已过期".to_owned())
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
     }
 
     pub fn cancel(&self, flow_id: Option<&str>) {
@@ -117,22 +134,13 @@ fn create_isolated_home(prefix: &str) -> io::Result<tempfile::TempDir> {
     builder.tempdir()
 }
 
-fn build_isolated_agy_command(binary: &Path, home: &Path) -> Command {
+/// 本机模式沿用官方默认用户目录，不指定凭据存储方式或继承外部认证参数。
+fn build_local_agy_command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.current_dir(home)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("TMPDIR", home)
-        .env("TMP", home)
-        .env("TEMP", home)
-        .env("GEMINI_HOME", home.join(".gemini"))
-        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        .env_remove("GEMINI_HOME")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("AGY_UNIFIED_LOGIN", "1")
         .env("NO_BROWSER", "1")
@@ -143,6 +151,20 @@ fn build_isolated_agy_command(binary: &Path, home: &Path) -> Command {
         .env_remove("GOOGLE_GEMINI_BASE_URL")
         .env_remove("CLOUD_CODE_URL")
         .kill_on_drop(true);
+    cmd
+}
+
+/// 管理账号时只在隔离目录中运行，不影响本机客户端。
+fn build_isolated_agy_command(binary: &Path, home: &Path) -> Command {
+    let mut cmd = build_local_agy_command(binary);
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("TMP", home)
+        .env("TEMP", home)
+        .env("GEMINI_HOME", home.join(".gemini"))
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     cmd
 }
 
@@ -218,7 +240,7 @@ pub fn verified_email_from_jwt(jwt: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Parses `agy login --status` stdout (`Signed in as user@example.com (Google OAuth).`).
+/// 仅识别一条官方登录结果，兼容带登录方式和仅带句号的邮箱输出。
 pub fn parse_status_email(stdout: &[u8]) -> AppResult<String> {
     let text = std::str::from_utf8(stdout)
         .map_err(|_| AppError::InvalidInput("无法解析 agy 登录状态输出".to_owned()))?;
@@ -236,7 +258,7 @@ pub fn parse_status_email(stdout: &[u8]) -> AppResult<String> {
     let email = value
         .split_once(" (")
         .map(|(mail, _)| mail)
-        .unwrap_or(value)
+        .unwrap_or_else(|| value.strip_suffix('.').unwrap_or(value))
         .trim();
     let (local, domain) = email
         .split_once('@')
@@ -321,10 +343,15 @@ async fn resolve_unified_agy_binary() -> AppResult<PathBuf> {
     Ok(binary)
 }
 
-/// Starts an isolated `agy login --no-browser` process and returns its official Google OAuth URL
-/// without opening any browser automatically.
+/// 只有官方明确返回未登录时才使用本机环境，查询异常时保留隔离授权。
+fn use_shared_login(status: AppResult<Option<String>>) -> bool {
+    matches!(status, Ok(None))
+}
+
+/// 根据本机状态选择授权环境，自动和手动回调都使用同一选择规则。
 pub async fn prepare_antigravity_oauth_session(
     expected_email: Option<String>,
+    manual: bool,
 ) -> AppResult<(String, AntigravityOAuthSession)> {
     let binary = resolve_unified_agy_binary().await?;
     let temp_dir = tokio::task::spawn_blocking(|| create_isolated_home("switchyard-agy-login-"))
@@ -332,9 +359,22 @@ pub async fn prepare_antigravity_oauth_session(
         .map_err(|_| AppError::InvalidInput("创建隔离登录目录失败".to_owned()))?
         .map_err(|e| AppError::InvalidInput(format!("创建隔离登录目录失败: {e}")))?;
 
-    let mut cmd = build_isolated_agy_command(&binary, temp_dir.path());
-    cmd.args(["login", "--no-browser"])
-        .stdin(Stdio::piped())
+    let desktop = use_shared_login(read_login_status(build_local_agy_command(&binary)).await);
+    let mut cmd = if desktop {
+        let mut cmd = build_local_agy_command(&binary);
+        cmd.current_dir(temp_dir.path());
+        cmd
+    } else {
+        build_isolated_agy_command(&binary, temp_dir.path())
+    };
+    cmd.arg("login");
+    if cfg!(windows) && !manual {
+        // 仅限制子进程查找 rundll32，避免 agy 拉起有登录记录的默认浏览器。
+        cmd.env("PATH", temp_dir.path()).env_remove("NO_BROWSER");
+    } else {
+        cmd.arg("--no-browser");
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -352,6 +392,7 @@ pub async fn prepare_antigravity_oauth_session(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
         binary,
+        desktop,
         process: Some((child, temp_dir)),
         stderr: tokio::spawn(read_bounded(stderr)),
     };
@@ -413,8 +454,14 @@ pub async fn prepare_antigravity_oauth_session(
     Ok((flow_id, session))
 }
 
-async fn verify_live_status_email(binary: &Path, home: &Path) -> AppResult<String> {
-    let mut cmd = build_isolated_agy_command(binary, home);
+/// 只查询官方统一登录状态，不读取本机凭据内容。
+pub async fn local_login_email() -> AppResult<Option<String>> {
+    let binary = resolve_unified_agy_binary().await?;
+    read_login_status(build_local_agy_command(&binary)).await
+}
+
+/// 区分官方明确未登录和命令执行异常，检查失败不能显示为已登录。
+async fn read_login_status(mut cmd: Command) -> AppResult<Option<String>> {
     cmd.args(["login", "--status"])
         .env("AGY_CLI_NONINTERACTIVE_HEADLESS", "1")
         .stdin(Stdio::null())
@@ -432,9 +479,12 @@ async fn verify_live_status_email(binary: &Path, home: &Path) -> AppResult<Strin
             String::from_utf8_lossy(&output.stderr),
             String::from_utf8_lossy(&output.stdout)
         );
+        if combined.to_ascii_lowercase().contains("not signed in") {
+            return Ok(None);
+        }
         return Err(AppError::InvalidInput(classify_login_error(&combined)));
     }
-    parse_status_email(&output.stdout)
+    parse_status_email(&output.stdout).map(Some)
 }
 
 /// Validates the raw `agy` token file against token completeness, expiry, JWT verified email,
@@ -524,13 +574,18 @@ pub fn build_verified_oauth_blob(
     })
 }
 
-/// Submits the user's pasted callback URL or authorization code to the isolated `agy` process,
-/// verifies token freshness, JWT verified email, and live `agy login --status` identity.
+/// 本机授权只返回官方确认的邮箱，不把桌面端凭据带回管理流程。
+pub enum LoginResult {
+    Desktop(String),
+    Isolated(AntigravityCredentialBlob),
+}
+
+/// 仅手动模式写入授权码，随后在发起授权的环境中复核登录账号。
 pub async fn finish_antigravity_oauth_session(
     mut session: AntigravityOAuthSession,
-    raw_input: &str,
-) -> AppResult<AntigravityCredentialBlob> {
-    let input = sanitize_login_input(raw_input)?;
+    raw_input: Option<&str>,
+) -> AppResult<LoginResult> {
+    let input = raw_input.map(sanitize_login_input).transpose()?;
     let (child, temp_dir) = session
         .process
         .as_mut()
@@ -545,8 +600,9 @@ pub async fn finish_antigravity_oauth_session(
         .ok_or_else(|| AppError::InvalidInput("登录会话输出通道已关闭，请重试".to_owned()))?;
 
     let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(FINISH_TIMEOUT, async {
-        let line = format!("{input}\n");
         let write_fut = async move {
+            let Some(input) = input else { return Ok(()) };
+            let line = format!("{input}\n");
             stdin.write_all(line.as_bytes()).await?;
             stdin.flush().await
         };
@@ -581,6 +637,19 @@ pub async fn finish_antigravity_oauth_session(
         return Err(AppError::InvalidInput(classify_login_error(&combined)));
     }
 
+    let status_cmd = if session.desktop {
+        build_local_agy_command(&session.binary)
+    } else {
+        build_isolated_agy_command(&session.binary, temp_dir.path())
+    };
+    let status_email = read_login_status(status_cmd).await?.ok_or_else(|| {
+        AppError::InvalidInput("官方 agy 未确认登录，请完成 Google 授权后重试".into())
+    })?;
+    if session.desktop {
+        verify_expected_email(session.expected_email.as_deref(), &status_email)?;
+        return Ok(LoginResult::Desktop(status_email));
+    }
+
     let profile_dir = temp_dir.path().join(".gemini").join("antigravity-cli");
     let (raw_token, is_unified_file) = tokio::task::spawn_blocking(move || {
         let unified_path = profile_dir.join(CLI_UNIFIED_TOKEN_FILE);
@@ -596,15 +665,13 @@ pub async fn finish_antigravity_oauth_session(
     .map_err(|_| AppError::InvalidInput("读取 agy 凭据文件线程异常".to_owned()))?
     .map_err(|e| AppError::InvalidInput(format!("读取 agy 登录凭据失败: {e}")))?;
 
-    // Live verification via `agy login --status` inside the exact same isolated HOME.
-    let status_email = verify_live_status_email(&session.binary, temp_dir.path()).await?;
-
     build_verified_oauth_blob(
         &raw_token,
         is_unified_file,
         &status_email,
         session.expected_email.as_deref(),
     )
+    .map(LoginResult::Isolated)
 }
 
 pub fn session_ttl() -> Duration {
@@ -614,6 +681,78 @@ pub fn session_ttl() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 已登录或无法确认时都不能覆盖现有账号。
+    #[test]
+    fn shared_login_requires_explicit_signed_out_status() {
+        assert!(use_shared_login(Ok(None)));
+        assert!(!use_shared_login(Ok(Some("dev@example.com".into()))));
+        assert!(!use_shared_login(Err(AppError::InvalidInput("超时".into()))));
+    }
+
+    /// 模拟官方进程完成回调，确认两种登录目标都只消费一次。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_callback_should_verify_each_login_target_once() {
+        verify_callback_target(false).await;
+        verify_callback_target(true).await;
+    }
+
+    /// 本机流程不提供凭据文件，必须仅根据官方状态确认登录。
+    #[cfg(windows)]
+    async fn verify_callback_target(desktop: bool) {
+        let home = create_isolated_home("switchyard-test-").unwrap();
+        let binary = home.path().join("fixture.cmd");
+        fs::write(
+            &binary,
+            r#"@echo off
+if "%2"=="--status" echo Signed in as dev@example.com.
+exit /b 0
+"#,
+        )
+        .unwrap();
+        if !desktop {
+            let profile = home.path().join(".gemini/antigravity-cli");
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(
+                profile.join(CLI_UNIFIED_TOKEN_FILE),
+                r#"{"token":{"access_token":"fixture","refresh_token":"fixture"}}"#,
+            )
+            .unwrap();
+        }
+        let mut child = build_isolated_agy_command(&binary, home.path())
+            .arg("login")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = tokio::spawn(read_bounded(child.stderr.take().unwrap()));
+        let pending = PendingAntigravityOAuth::default();
+        pending.insert(
+            "test".into(),
+            AntigravityOAuthSession {
+                auth_url: String::new(),
+                expected_email: Some("dev@example.com".into()),
+                binary,
+                desktop,
+                process: Some((child, home)),
+                stderr,
+            },
+        );
+        let session = pending.wait_for_callback("test").await.unwrap();
+        assert!(pending.wait_for_callback("test").await.is_err());
+        match finish_antigravity_oauth_session(session, None).await.unwrap() {
+            LoginResult::Desktop(email) => {
+                assert!(desktop);
+                assert_eq!(email, "dev@example.com");
+            }
+            LoginResult::Isolated(blob) => {
+                assert!(!desktop);
+                assert_eq!(blob.email, "dev@example.com");
+            }
+        }
+    }
 
     #[test]
     fn extract_complete_auth_url_should_wait_for_whitespace_or_eof() {
@@ -632,10 +771,15 @@ mod tests {
         );
     }
 
+    /// 输出包含多账号时拒绝保存，句尾标点不属于邮箱。
     #[test]
     fn parse_status_email_should_extract_signed_in_account_strictly() {
         assert_eq!(
             parse_status_email(b"Signed in as dev@example.com (Google OAuth).\n").unwrap(),
+            "dev@example.com"
+        );
+        assert_eq!(
+            parse_status_email(b"Signed in as dev@example.com.\r\n").unwrap(),
             "dev@example.com"
         );
         assert!(parse_status_email(b"Warning: hint@example.com\n").is_err());

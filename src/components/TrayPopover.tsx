@@ -204,8 +204,8 @@ export function TrayPopover() {
     const el = cardRef.current;
     if (!el) return;
     let lastHeight = 0;
-    const minH = isMac ? 150 : 170;
-    const maxH = isMac ? 360 : 380;
+    const minH = isMac ? 150 : 186;
+    const maxH = isMac ? 360 : 396;
     const syncHeight = () => {
       const h = Math.ceil(el.getBoundingClientRect().height);
       if (h > 60 && Math.abs(h - lastHeight) >= 2) {
@@ -300,8 +300,13 @@ export function TrayPopover() {
   return (
     <div
       ref={cardRef}
-      className={isMac ? "w-full" : "w-full p-[10px]"}
+      className={isMac ? "w-full" : "w-full pt-[14px] px-[18px] pb-[22px]"}
       style={{ background: "transparent" }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          void api.hideTrayPopover();
+        }
+      }}
     >
       <div
         className="w-full rounded-[12px] overflow-hidden flex flex-col select-none"
@@ -309,9 +314,7 @@ export function TrayPopover() {
           background: "var(--card)",
           border: "1px solid var(--line)",
           color: "var(--fg)",
-          boxShadow: isMac
-            ? undefined
-            : "0 10px 24px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08)",
+          boxShadow: isMac ? undefined : "var(--tray-shadow)",
         }}
       >
       {/* Header */}

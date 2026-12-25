@@ -51,6 +51,9 @@ export const api = {
     invoke<AccountSummary>("create_account", { req }),
   setAccountEnabled: (accountId: string, enabled: boolean) =>
     invoke<AccountSummary[]>("set_account_enabled", { accountId, enabled }),
+  // 仅退出管理器中的授权，保留原账号用于重新登录。
+  logoutAccount: (accountId: string) =>
+    invoke<AccountSummary[]>("logout_account", { accountId }),
   deleteAccount: (accountId: string) =>
     invoke<void>("delete_account", { accountId }),
   discoverLocalCodexAccount: () =>
@@ -75,11 +78,16 @@ export const api = {
 
   discoverLocalAntigravityAccount: () =>
     invoke<AccountSummary[]>("discover_local_antigravity_account"),
-  prepareAntigravityOAuthLogin: (expectedEmail?: string | null) =>
+  // 本机统一登录和管理器隔离授权分别查询。
+  antigravityLocalLoginEmail: () => invoke<string | null>("antigravity_local_login_email"),
+  // 官方授权自动选择环境，手动回调只改变授权码提交方式。
+  prepareAntigravityOAuthLogin: (expectedEmail?: string | null, manual = false) =>
     invoke<PreparedOAuthFlow>("prepare_antigravity_oauth_login", {
+      manual,
       expectedEmail: expectedEmail ?? null,
     }),
-  submitAntigravityOAuthCallback: (flowId: string, callbackInput: string) =>
+  // 空值表示等待官方进程完成，手动提交时传入回调或授权码。
+  submitAntigravityOAuthCallback: (flowId: string, callbackInput: string | null) =>
     invoke<AccountSummary[]>("submit_antigravity_oauth_callback", {
       flowId,
       callbackInput,

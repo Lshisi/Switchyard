@@ -15,6 +15,12 @@ import type {
   PreparedOAuthFlow,
 } from "../../types/domain";
 
+/** 以官方链接的回调地址为准，官网回调仍需手动输入。 */
+function usesLocalCallback(flow: PreparedOAuthFlow) {
+  const redirect = new URL(flow.authUrl).searchParams.get("redirect_uri");
+  return /^http:\/\/(localhost|127\.0\.0\.1):\d+\/auth\/callback$/.test(redirect ?? "");
+}
+
 export type OAuthLoginProvider = "codex" | "antigravity";
 
 interface Props {
@@ -26,11 +32,7 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-/**
- * Quiet, privacy-first OAuth modal shared by Codex & Antigravity.
- * Never auto-opens the default system browser; always lets the user open in an
- * Incognito/Private window or copy the authorization link into an isolated profile.
- */
+/** 仅由用户打开无痕窗口或复制链接，自动回调只接受当前弹窗的登录结果。 */
 export function OAuthLoginModal({
   open,
   provider,
@@ -49,6 +51,11 @@ export function OAuthLoginModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [showCodexManual, setShowCodexManual] = useState(false);
 
+  const [manual, setManual] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [finishedError, setFinishedError] = useState(false);
+  const callbacks = useRef({ onSuccess, onClose });
+  callbacks.current = { onSuccess, onClose };
   const flowIdRef = useRef<string | null>(null);
   const completedRef = useRef(false);
 
@@ -61,8 +68,14 @@ export function OAuthLoginModal({
     }
   };
 
+  // 切换模式或重试会取消旧进程，避免把上一轮回调交给新会话。
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setManual(false);
+      return;
+    }
+    setSubmitting(false);
+    setFinishedError(false);
     let disposed = false;
     completedRef.current = false;
     flowIdRef.current = null;
@@ -77,7 +90,7 @@ export function OAuthLoginModal({
     const runPrepare =
       provider === "codex"
         ? api.prepareCodexOAuthLogin(expectedEmail)
-        : api.prepareAntigravityOAuthLogin(expectedEmail);
+        : api.prepareAntigravityOAuthLogin(expectedEmail, manual);
 
     runPrepare
       .then((prepared) => {
@@ -87,6 +100,23 @@ export function OAuthLoginModal({
         }
         flowIdRef.current = prepared.flowId;
         setFlow(prepared);
+        if (provider !== "antigravity" || !usesLocalCallback(prepared)) return;
+
+        // 等待期间允许取消，不因父组件刷新而重新发起登录。
+        void api.submitAntigravityOAuthCallback(prepared.flowId, null).then(
+          (accounts) => {
+            if (disposed || flowIdRef.current !== prepared.flowId) return;
+            completedRef.current = true;
+            flowIdRef.current = null;
+            callbacks.current.onSuccess(accounts, expectedEmail);
+            callbacks.current.onClose();
+          },
+          (err) => {
+            if (disposed || flowIdRef.current !== prepared.flowId) return;
+            setFinishedError(true);
+            setSubmitError(String(err));
+          },
+        );
       })
       .catch((err) => {
         if (!disposed) {
@@ -105,7 +135,7 @@ export function OAuthLoginModal({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, provider, expectedEmail]);
+  }, [open, provider, expectedEmail, manual, attempt]);
 
   useEffect(() => {
     if (!open || provider !== "codex") return;
@@ -153,7 +183,7 @@ export function OAuthLoginModal({
     ? `重新授权 · ${isCodex ? "Codex" : "Antigravity"}`
     : isCodex
       ? "Codex 官方登录"
-      : "Antigravity 官方登录";
+      : "Antigravity 官方授权";
 
   const handleCopyUrl = () => {
     if (!flow) return;
@@ -177,6 +207,7 @@ export function OAuthLoginModal({
     }
   };
 
+  // 手动授权码只提交一次，失败后重新生成链接。
   const handleSubmitCallback = async () => {
     if (!flow || !callbackInput.trim()) return;
     setSubmitting(true);
@@ -196,6 +227,7 @@ export function OAuthLoginModal({
       }
     } catch (err) {
       setSubmitting(false);
+      if (!isCodex) setFinishedError(true);
       setSubmitError(String(err));
     }
   };
@@ -227,7 +259,7 @@ export function OAuthLoginModal({
                 style={{ background: "var(--pill)", color: "var(--muted)" }}
               >
                 <ShieldCheck size={11} />
-                无痕隔离
+                {isCodex ? "无痕隔离" : "无痕窗口"}
               </span>
             </div>
             <p className="text-xs mt-1 mb-0" style={{ color: "var(--muted)" }}>
@@ -268,7 +300,7 @@ export function OAuthLoginModal({
               <span>
                 {isCodex
                   ? "正在准备 OpenAI PKCE 授权链接…"
-                  : "正在通过隔离的官方 agy CLI 生成 Google 授权链接…"}
+                  : "正在通过官方 agy 生成 Google 授权链接…"}
               </span>
             </div>
           ) : prepareError ? (
@@ -309,7 +341,7 @@ export function OAuthLoginModal({
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
-                    disabled={openingIncognito}
+                    disabled={openingIncognito || finishedError}
                     className="mg-pill mg-pill-primary"
                     onClick={() => void handleOpenIncognito()}
                   >
@@ -319,6 +351,7 @@ export function OAuthLoginModal({
                   <button
                     type="button"
                     className="mg-pill"
+                    disabled={finishedError}
                     onClick={handleCopyUrl}
                   >
                     {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -327,7 +360,7 @@ export function OAuthLoginModal({
                 </div>
               </div>
 
-              {isCodex ? (
+              {finishedError ? null : isCodex ? (
                 <div
                   className="pt-3 space-y-2"
                   style={{ borderTop: "1px solid var(--line-2)" }}
@@ -378,6 +411,11 @@ export function OAuthLoginModal({
                     </div>
                   )}
                 </div>
+              ) : usesLocalCallback(flow) ? (
+                <div className="flex items-center gap-2 pt-3" style={{ borderTop: "1px solid var(--line-2)" }}>
+                  <RefreshCw size={12} className="animate-spin shrink-0" />
+                  <span>等待 Google 回调，登录后自动校验并保存</span>
+                </div>
               ) : (
                 <div
                   className="pt-3 space-y-2"
@@ -390,7 +428,7 @@ export function OAuthLoginModal({
                     className="m-0 leading-relaxed"
                     style={{ color: "var(--muted)" }}
                   >
-                    在无痕窗口完成 Google 登录后，复制浏览器地址栏的回调链接（或授权码）粘贴到下方，将自动校验令牌、邮箱与登录状态。
+                    在无痕窗口完成 Google 登录后，将回调链接或授权码粘贴到下方，提交后会核对登录状态。
                   </p>
                   <div className="flex items-center gap-2 pt-0.5">
                     <input
@@ -433,6 +471,20 @@ export function OAuthLoginModal({
               )}
             </>
           ) : null}
+          {!isCodex && !preparing && (
+            <div className="flex gap-2">
+              {(finishedError || prepareError) && (
+                <button className="mg-pill" onClick={() => setAttempt((n) => n + 1)}>
+                  重新生成登录链接
+                </button>
+              )}
+              {(manual || prepareError || (flow && usesLocalCallback(flow))) && (
+                <button className="mg-pill" disabled={submitting} onClick={() => setManual(!manual)}>
+                  {manual ? "返回默认登录" : "换用手动登录并生成新链接"}
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div
@@ -445,7 +497,7 @@ export function OAuthLoginModal({
           <span style={{ color: "var(--muted)" }}>
             {isCodex
               ? "回调端口仅监听 127.0.0.1，凭据加密存于本机密库"
-              : "登录运行在独立临时 HOME，不影响当前桌面端会话"}
+              : "本机未登录时会同步登录并导入账号，已有登录保持不变"}
           </span>
           <button
             type="button"

@@ -102,7 +102,16 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 if let Some(main_win) = app.get_webview_window("main") {
+                    #[cfg(target_os = "windows")]
+                    {
+                        // Strip native title bar on Windows so the custom header isn't duplicated.
+                        // Tao keeps WS_THICKFRAME + undecorated shadow for resize borders & Aero Snap.
+                        let _ = main_win.set_decorations(false);
+                        let _ = main_win.set_size(tauri::LogicalSize::new(720.0, 520.0));
+                    }
                     let _ = main_win.center();
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
                 }
                 tray::setup_tray(app)?;
             }
@@ -166,6 +175,7 @@ pub fn run() {
             commands::accounts::create_account,
             commands::accounts::set_account_enabled,
             commands::providers::set_provider_enabled,
+            commands::accounts::logout_account,
             commands::accounts::delete_account,
             commands::accounts::discover_local_codex_account,
             commands::oauth::open_url_in_incognito,
@@ -176,6 +186,7 @@ pub fn run() {
             commands::accounts::switch_codex_official_account,
             commands::accounts::restart_codex_desktop,
             commands::accounts::discover_local_antigravity_account,
+            commands::oauth::antigravity_local_login_email,
             commands::oauth::prepare_antigravity_oauth_login,
             commands::oauth::submit_antigravity_oauth_callback,
             commands::oauth::cancel_antigravity_oauth_login,

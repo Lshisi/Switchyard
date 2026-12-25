@@ -1,4 +1,4 @@
-import { Check, Clock, KeyRound, LogIn, RefreshCw, Trash2 } from "lucide-react";
+import { Check, Clock, KeyRound, LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
 import { formatResetTime, maskEmail, statusDotColor } from "../../lib/format";
 import type { AccountSummary, QuotaGroupSummary } from "../../types/domain";
 
@@ -36,12 +36,14 @@ interface Props {
   onToggleEnabled: (acc: AccountSummary) => void;
   onRefreshQuota: (acc: AccountSummary) => void;
   onOpenNotes: (acc: AccountSummary) => void;
+  onLogout: (account: AccountSummary) => void;
   onDelete: (id: string, email: string) => void;
   onSwitch: (acc: AccountSummary) => void;
   onDiscoverLocal: () => void;
   onOAuthAuthorize: (expectedEmail: string) => void;
 }
 
+/** 本机登录标记仅代表官方统一登录状态，不推断客户端窗口状态。 */
 export function AntigravityAccountRow({
   account: acc,
   masked,
@@ -51,6 +53,7 @@ export function AntigravityAccountRow({
   onToggleEnabled,
   onRefreshQuota,
   onOpenNotes,
+  onLogout,
   onDelete,
   onSwitch,
   onDiscoverLocal,
@@ -162,6 +165,18 @@ export function AntigravityAccountRow({
           >
             <KeyRound size={13} />
           </button>
+          {acc.hasOauthCredential && (
+            <button
+              type="button"
+              disabled={isRefreshing || isSwitching}
+              className="mg-icon-btn"
+              title="退出登录（保留账号）"
+              aria-label="退出登录"
+              onClick={() => onLogout(acc)}
+            >
+              <LogOut size={13} />
+            </button>
+          )}
           <button
             type="button"
             className="mg-icon-btn"
@@ -172,7 +187,7 @@ export function AntigravityAccountRow({
           </button>
           {!acc.hasOauthCredential ? (
             <>
-              {acc.isActive && (
+              {acc.isActive && !acc.requiresReauth && (
                 <button
                   type="button"
                   disabled={discovering}
@@ -188,7 +203,7 @@ export function AntigravityAccountRow({
                 onClick={() => onOAuthAuthorize(acc.email)}
               >
                 <LogIn size={12} />
-                官方授权
+                {acc.requiresReauth ? "重新授权" : "官方授权"}
               </button>
             </>
           ) : acc.requiresReauth ? (
@@ -206,7 +221,7 @@ export function AntigravityAccountRow({
               className={`mg-pill ml-0.5 ${acc.isActive ? "mg-pill-primary" : ""}`}
               onClick={() => onSwitch(acc)}
             >
-              {isSwitching ? "切换中…" : acc.isActive ? "活跃中" : "切换"}
+              {isSwitching ? "切换中…" : acc.isActive ? "打开桌面端" : "切换"}
             </button>
           )}
         </div>
@@ -218,6 +233,8 @@ export function AntigravityAccountRow({
             <span style={{ color: "var(--muted)" }}>
               正在通过官方 agy 刷新额度…
             </span>
+          ) : !acc.hasOauthCredential && acc.requiresReauth ? (
+            <span style={{ color: "var(--muted)" }}>已退出登录 · 账号资料已保留</span>
           ) : !acc.enabled ? (
             <span style={{ color: "var(--muted)" }}>
               已禁用 · 不参与批量刷新
@@ -225,7 +242,7 @@ export function AntigravityAccountRow({
           ) : !acc.hasOauthCredential ? (
             <span style={{ color: "var(--amber)" }}>
               {acc.isActive
-                ? "桌面端当前活跃 · 可直接「导入本机」或「官方授权」保存凭据"
+                ? "本机已登录 · 可直接「导入本机」或「官方授权」保存凭据"
                 : "未导入登录态 · 可点击「官方授权」或切到桌面端后点「导入本机」"}
             </span>
           ) : acc.requiresReauth ? (
@@ -288,7 +305,7 @@ export function AntigravityAccountRow({
           ) : (
             <span style={{ color: "var(--muted)" }}>
               {acc.isActive
-                ? "桌面端当前活跃 · 点击右上刷新图标读取额度"
+                ? "本机已登录 · 点击右上刷新图标读取额度"
                 : "尚未读取额度"}
             </span>
           )}

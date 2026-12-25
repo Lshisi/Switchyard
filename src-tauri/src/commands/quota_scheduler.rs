@@ -144,6 +144,7 @@ pub fn account_needs_auto_refresh(
     age_secs >= max_age_secs
 }
 
+/// 后台刷新只更新原授权，退出或重新授权后丢弃旧结果。
 pub(crate) async fn refresh_single_antigravity_quota_inner(
     state: &AppState,
     account_id: &str,
@@ -152,7 +153,7 @@ pub(crate) async fn refresh_single_antigravity_quota_inner(
         let Ok(guard) = state.core.lock() else {
             return false;
         };
-        let Ok((_, Some(cred_ref))) = guard.db.get_account_credential_meta(account_id) else {
+        let Ok((account, Some(cred_ref))) = guard.db.get_account_credential_meta(account_id) else {
             return false;
         };
         let Ok(Some(blob)) = guard
@@ -161,24 +162,22 @@ pub(crate) async fn refresh_single_antigravity_quota_inner(
         else {
             return false;
         };
-        (cred_ref, blob, guard.app_data_dir.clone())
+        (account.token_generation, cred_ref, blob, guard.app_data_dir.clone())
     };
-    let (cred_ref, mut blob, app_data_dir) = meta;
+    let (generation, cred_ref, mut blob, app_data_dir) = meta;
     let Ok(outcome) = fetch_antigravity_quota_via_cli(&app_data_dir, &mut blob).await else {
         return false;
     };
     if let Ok(guard) = state.core.lock() {
+        if !guard.db.bump_token_generation_if_current(
+            account_id, generation, outcome.subscription_tier.as_deref(),
+        ).unwrap_or(false) {
+            return false;
+        }
         if outcome.token_refreshed {
             let _ = guard
                 .vault
                 .seal(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND, &blob);
-        }
-        if let Some(ref tier) = outcome.subscription_tier {
-            let _ = guard.db.upsert_oauth_account(
-                PlatformKind::AntigravityDesktop,
-                &blob.email,
-                Some(tier.as_str()),
-            );
         }
         let _ = guard
             .db

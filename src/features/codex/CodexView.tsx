@@ -260,6 +260,19 @@ export function CodexView({
     }
   };
 
+  // 退出只移除 Switchyard 保存的授权，保留账号和独立客户端会话。
+  const handleLogout = async (acc: AccountSummary) => {
+    const email = maskEmail(acc.email, masked);
+    if (!window.confirm(`退出 ${email} 在 Switchyard 中的登录？\n账号、密码、2FA 和备注会保留，官方客户端不受影响。`)) return;
+    try {
+      onAccountsChange(await api.logoutAccount(acc.id));
+      onRefreshLogs();
+      onNotify(`${email} 已退出登录，可随时重新授权`);
+    } catch (err) {
+      onNotify(String(err));
+    }
+  };
+
   const handleDeleteAccount = async (id: string, email: string) => {
     try {
       await api.deleteAccount(id);
@@ -565,6 +578,7 @@ export function CodexView({
               `Codex · ${acc.email.split("@")[0]}`,
             )
           }
+          onLogout={handleLogout}
           onDeleteAccount={handleDeleteAccount}
           onSwitchAccount={handleSwitchAccount}
         />

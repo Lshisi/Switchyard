@@ -24,6 +24,7 @@
   --amber-soft: rgba(180, 83, 9, 0.14);
   --red: #c13232;
   --red-soft: rgba(193, 50, 50, 0.14);
+  --tray-shadow: 0 3px 10px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.05);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
@@ -51,6 +52,7 @@
     --amber-soft: rgba(251, 191, 36, 0.16);
     --red: #f87171;
     --red-soft: rgba(248, 113, 113, 0.16);
+    --tray-shadow: 0 4px 12px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.18);
   }
 }
 
@@ -91,6 +93,49 @@ html.tray-mode #root {
   backdrop-filter: saturate(1.5) blur(18px);
   -webkit-backdrop-filter: saturate(1.5) blur(18px);
   border-bottom: 1px solid var(--line-2);
+}
+
+.mg-topbar-win {
+  box-shadow: inset 0 1px 0 var(--line-2);
+}
+
+.mg-win-btn {
+  width: 38px;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.mg-win-btn:focus,
+.mg-win-btn:focus-visible {
+  outline: none;
+}
+
+.mg-win-btn.is-hovered {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--fg);
+}
+
+.mg-win-btn.is-active {
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg);
+}
+
+.mg-win-btn-close.is-hovered {
+  background: #e81123;
+  color: #ffffff;
+}
+
+.mg-win-btn-close.is-active {
+  background: #c50f1f;
+  color: #ffffff;
 }
 
 .mg-seg {

@@ -9,9 +9,6 @@ const isTrayPopover =
 
 if (isTrayPopover) {
   document.documentElement.classList.add("tray-mode");
-  if (!navigator.platform.toLowerCase().includes("mac")) {
-    document.documentElement.classList.add("tray-soft-shadow");
-  }
 }
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
