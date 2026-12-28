@@ -835,7 +835,15 @@ export function PelicanView({
                             <span>后台运行中 · {elapsedSec}s</span>
                           ) : (
                             <>
-                              <span>首字 {formatMs(run.ttftMs)}</span>
+                              <span
+                                title={
+                                  run.ttftMs == null
+                                    ? "当前通道未返回逐 token 流式分片，无法统计首字耗时，速率按总耗时计算"
+                                    : undefined
+                                }
+                              >
+                                首字 {formatMs(run.ttftMs)}
+                              </span>
                               <span>总计 {formatMs(run.durationMs)}</span>
                               {run.tokensPerSecond ? (
                                 <span>{run.tokensPerSecond} tok/s</span>

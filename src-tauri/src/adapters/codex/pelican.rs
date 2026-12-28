@@ -59,7 +59,16 @@ pub struct PelicanRunRecord {
 struct StreamOutcome {
     raw_reply: String,
     response_model: Option<String>,
+    /// Elapsed ms until the first real streamed token delta (`None` when the upstream protocol
+    /// does not emit per-token streaming deltas, e.g. `codex exec --json` or `.done`-only SSE).
     ttft_ms: Option<u64>,
+    /// Number of incremental streaming delta chunks received (reasoning + visible output text).
+    stream_delta_count: usize,
+    /// True when at least one streaming reasoning delta arrived before/during generation.
+    saw_reasoning_delta: bool,
+    /// True when reasoning occurred silently before `ttft_ms` (without streaming reasoning deltas),
+    /// meaning `output_tokens` includes earlier reasoning tokens generated prior to `ttft_ms`.
+    reasoning_preceded_ttft: bool,
     duration_ms: u64,
     output_tokens: Option<u64>,
 }
@@ -395,7 +404,6 @@ async fn execute_official_codex_cli(
         buf
     });
 
-    let mut ttft_ms: Option<u64> = None;
     let mut response_model: Option<String> = None;
     let mut output_tokens: Option<u64> = None;
     let mut streamed_text = String::new();
@@ -413,10 +421,8 @@ async fn execute_official_codex_cli(
             };
             parse_codex_cli_event(
                 &ev,
-                started,
                 &mut streamed_text,
                 &mut response_model,
-                &mut ttft_ms,
                 &mut output_tokens,
                 &mut cli_error,
             );
@@ -464,7 +470,12 @@ async fn execute_official_codex_cli(
     Ok(StreamOutcome {
         raw_reply,
         response_model,
-        ttft_ms,
+        // `codex exec --json` only emits `agent_message` / `reasoning` via `item.completed` after
+        // generation finishes, so true TTFT cannot be observed on this channel.
+        ttft_ms: None,
+        stream_delta_count: 0,
+        saw_reasoning_delta: false,
+        reasoning_preceded_ttft: false,
         duration_ms: started.elapsed().as_millis() as u64,
         output_tokens,
     })
@@ -472,10 +483,8 @@ async fn execute_official_codex_cli(
 
 fn parse_codex_cli_event(
     ev: &Value,
-    started: Instant,
     streamed_text: &mut String,
     response_model: &mut Option<String>,
-    ttft_ms: &mut Option<u64>,
     output_tokens: &mut Option<u64>,
     cli_error: &mut Option<String>,
 ) {
@@ -516,16 +525,11 @@ fn parse_codex_cli_event(
         if let Some(item) = ev.get("item") {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
             if item_type == "agent_message" || item_type == "assistant_message" {
-                if ttft_ms.is_none() {
-                    *ttft_ms = Some(started.elapsed().as_millis() as u64);
-                }
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
                     if !text.is_empty() {
                         *streamed_text = text.to_owned();
                     }
                 }
-            } else if item_type == "reasoning" && ttft_ms.is_none() {
-                *ttft_ms = Some(started.elapsed().as_millis() as u64);
             }
         }
     }
@@ -623,15 +627,15 @@ fn build_record(
                 }
             });
             let tokens_per_second = output_tokens.and_then(|toks| {
-                let gen_ms = match out.ttft_ms {
-                    Some(ttft) if out.duration_ms > ttft + 50 => out.duration_ms - ttft,
-                    _ => out.duration_ms,
-                };
-                if gen_ms > 0 {
-                    Some((toks as f64 / (gen_ms as f64 / 1000.0) * 10.0).round() / 10.0)
-                } else {
-                    None
-                }
+                compute_tokens_per_second(
+                    toks,
+                    &out.raw_reply,
+                    out.duration_ms,
+                    out.ttft_ms,
+                    out.stream_delta_count,
+                    out.saw_reasoning_delta,
+                    out.reasoning_preceded_ttft,
+                )
             });
             let (status, error_message) = if html.is_some() {
                 ("ok".to_owned(), None)
@@ -686,6 +690,44 @@ fn build_record(
             tokens_per_second: None,
             created_at,
         },
+    }
+}
+
+fn compute_tokens_per_second(
+    output_tokens: u64,
+    raw_reply: &str,
+    duration_ms: u64,
+    ttft_ms: Option<u64>,
+    stream_delta_count: usize,
+    saw_reasoning_delta: bool,
+    reasoning_preceded_ttft: bool,
+) -> Option<f64> {
+    if duration_ms == 0 {
+        return None;
+    }
+
+    // In byte-level BPE tokenizers, visible text cannot encode to more tokens than its UTF-8
+    // byte length. If `output_tokens` exceeds `raw_reply.len()`, hidden reasoning tokens were
+    // billed into `output_tokens` even when a relay omitted reasoning events and usage details.
+    let hidden_reasoning_suspected = !saw_reasoning_delta
+        && !raw_reply.is_empty()
+        && output_tokens > raw_reply.len() as u64 + 16;
+
+    // Only subtract `ttft_ms` when generation was genuinely streamed across multiple deltas and
+    // `ttft_ms` was captured before any billed output tokens (including reasoning) were produced.
+    let use_stream_window = !reasoning_preceded_ttft
+        && !hidden_reasoning_suspected
+        && stream_delta_count >= 2;
+
+    let gen_ms = match ttft_ms {
+        Some(ttft) if use_stream_window && duration_ms > ttft + 50 => duration_ms - ttft,
+        _ => duration_ms,
+    };
+
+    if gen_ms > 0 {
+        Some((output_tokens as f64 / (gen_ms as f64 / 1000.0) * 10.0).round() / 10.0)
+    } else {
+        None
     }
 }
 
@@ -746,7 +788,11 @@ struct SseParseState {
     raw_reply: String,
     response_model: Option<String>,
     ttft_ms: Option<u64>,
+    stream_delta_count: usize,
+    saw_reasoning_delta: bool,
+    saw_reasoning_without_delta: bool,
     output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
     incomplete_reason: Option<String>,
     reasoning_chars: usize,
     event_types: Vec<String>,
@@ -894,10 +940,23 @@ async fn execute_responses_request(
         ));
     }
 
+    // A relay that buffers the entire HTML payload and flushes it inside one large delta event
+    // did not genuinely stream token-by-token, so suppress the misleading completion-time TTFT.
+    let ttft_ms = if state.stream_delta_count <= 1 && state.raw_reply.len() > 256 {
+        None
+    } else {
+        state.ttft_ms
+    };
+    let reasoning_preceded_ttft = !state.saw_reasoning_delta
+        && (state.saw_reasoning_without_delta || state.reasoning_tokens.is_some_and(|r| r > 0));
+
     Ok(StreamOutcome {
         raw_reply: state.raw_reply,
         response_model: state.response_model,
-        ttft_ms: state.ttft_ms,
+        ttft_ms,
+        stream_delta_count: state.stream_delta_count,
+        saw_reasoning_delta: state.saw_reasoning_delta,
+        reasoning_preceded_ttft,
         duration_ms: started.elapsed().as_millis() as u64,
         output_tokens: state.output_tokens,
     })
@@ -999,15 +1058,31 @@ fn apply_sse_event(ev: &Value, started: Instant, state: &mut SseParseState) -> A
         }
     }
 
-    // Track reasoning progress so empty output errors explain whether the model got stuck reasoning.
+    // Track reasoning progress so empty output errors explain whether the model got stuck
+    // reasoning, and capture TTFT on true streaming reasoning deltas so `output_tokens`
+    // (which includes reasoning tokens) aligns with the measured generation window.
     if ev_type.contains("reasoning") {
-        if let Some(delta) = ev
+        let reasoning_snippet = ev
             .get("delta")
             .and_then(Value::as_str)
             .or_else(|| ev.pointer("/delta/text").and_then(Value::as_str))
-            .or_else(|| ev.get("text").and_then(Value::as_str))
+            .or_else(|| ev.get("text").and_then(Value::as_str));
+        if let Some(snippet) = reasoning_snippet {
+            if !snippet.is_empty() {
+                state.reasoning_chars += snippet.len();
+                if ev_type.ends_with(".delta") {
+                    state.saw_reasoning_delta = true;
+                    state.stream_delta_count += 1;
+                    if state.ttft_ms.is_none() {
+                        state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                } else if !state.saw_reasoning_delta && state.ttft_ms.is_none() {
+                    state.saw_reasoning_without_delta = true;
+                }
+            }
+        } else if ev_type.ends_with(".done") && !state.saw_reasoning_delta && state.ttft_ms.is_none()
         {
-            state.reasoning_chars += delta.len();
+            state.saw_reasoning_without_delta = true;
         }
     }
 
@@ -1019,6 +1094,7 @@ fn apply_sse_event(ev: &Value, started: Instant, state: &mut SseParseState) -> A
             .or_else(|| ev.get("text").and_then(Value::as_str));
         if let Some(delta) = delta_opt {
             if !delta.is_empty() {
+                state.stream_delta_count += 1;
                 if state.ttft_ms.is_none() {
                     state.ttft_ms = Some(started.elapsed().as_millis() as u64);
                 }
@@ -1026,31 +1102,27 @@ fn apply_sse_event(ev: &Value, started: Instant, state: &mut SseParseState) -> A
             }
         }
     } else if ev_type == "response.output_text.done" && state.raw_reply.is_empty() {
+        // Completion event—never record TTFT here because text was not streamed incrementally.
         if let Some(text) = ev.get("text").and_then(Value::as_str) {
             if !text.is_empty() {
-                if state.ttft_ms.is_none() {
-                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
-                }
                 state.raw_reply.push_str(text);
             }
         }
     } else if ev_type == "response.content_part.done" && state.raw_reply.is_empty() {
         if let Some(text) = ev.pointer("/part/text").and_then(Value::as_str) {
             if !text.is_empty() {
-                if state.ttft_ms.is_none() {
-                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
-                }
                 state.raw_reply.push_str(text);
             }
         }
-    } else if ev_type == "response.output_item.done" && state.raw_reply.is_empty() {
+    } else if ev_type == "response.output_item.done" {
         if let Some(item) = ev.get("item") {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if item_type != "reasoning" {
+            if item_type == "reasoning" {
+                if !state.saw_reasoning_delta && state.ttft_ms.is_none() {
+                    state.saw_reasoning_without_delta = true;
+                }
+            } else if state.raw_reply.is_empty() {
                 if let Some(text) = extract_text_from_output_item(item) {
-                    if state.ttft_ms.is_none() {
-                        state.ttft_ms = Some(started.elapsed().as_millis() as u64);
-                    }
                     state.raw_reply.push_str(&text);
                 }
             }
@@ -1072,41 +1144,76 @@ fn apply_sse_event(ev: &Value, started: Instant, state: &mut SseParseState) -> A
                 .get("output_tokens")
                 .or_else(|| usage.get("completion_tokens"))
                 .and_then(Value::as_u64);
+            if let Some(rtoks) = extract_reasoning_tokens(usage) {
+                state.reasoning_tokens = Some(rtoks);
+            }
         }
         if state.raw_reply.is_empty() {
             if let Some(resp_obj) = ev.get("response") {
                 if let Some(text) = extract_text_from_response_json(resp_obj) {
-                    if state.ttft_ms.is_none() {
-                        state.ttft_ms = Some(started.elapsed().as_millis() as u64);
-                    }
                     state.raw_reply.push_str(&text);
                 }
             }
         }
-    } else if let Some(delta) = ev
-        .pointer("/choices/0/delta/content")
-        .or_else(|| ev.pointer("/choices/0/message/content"))
-        .and_then(Value::as_str)
-    {
-        if !delta.is_empty() {
-            if state.ttft_ms.is_none() {
-                state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+    } else {
+        // Chat-Completions-style SSE fallback (some relays translate `/responses` chunks)
+        if let Some(r_delta) = ev
+            .pointer("/choices/0/delta/reasoning_content")
+            .or_else(|| ev.pointer("/choices/0/delta/reasoning"))
+            .and_then(Value::as_str)
+        {
+            if !r_delta.is_empty() {
+                state.reasoning_chars += r_delta.len();
+                state.saw_reasoning_delta = true;
+                state.stream_delta_count += 1;
+                if state.ttft_ms.is_none() {
+                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
             }
-            state.raw_reply.push_str(delta);
+        }
+        if let Some(delta) = ev
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+        {
+            if !delta.is_empty() {
+                state.stream_delta_count += 1;
+                if state.ttft_ms.is_none() {
+                    state.ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                state.raw_reply.push_str(delta);
+            }
+        } else if state.raw_reply.is_empty() {
+            if let Some(msg) = ev
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+            {
+                if !msg.is_empty() {
+                    state.raw_reply.push_str(msg);
+                }
+            }
         }
     }
 
-    if state.output_tokens.is_none() {
-        if let Some(toks) = ev
-            .pointer("/usage/output_tokens")
-            .or_else(|| ev.pointer("/usage/completion_tokens"))
-            .and_then(Value::as_u64)
-        {
-            state.output_tokens = Some(toks);
+    if let Some(usage) = ev.get("usage") {
+        if state.output_tokens.is_none() {
+            state.output_tokens = usage
+                .get("output_tokens")
+                .or_else(|| usage.get("completion_tokens"))
+                .and_then(Value::as_u64);
+        }
+        if state.reasoning_tokens.is_none() {
+            state.reasoning_tokens = extract_reasoning_tokens(usage);
         }
     }
 
     Ok(())
+}
+
+fn extract_reasoning_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .or_else(|| usage.pointer("/completion_tokens_details/reasoning_tokens"))
+        .and_then(Value::as_u64)
 }
 
 fn extract_text_from_output_item(item: &Value) -> Option<String> {
@@ -1145,6 +1252,9 @@ fn parse_non_stream_json_response(body: &str, duration_ms: u64) -> AppResult<Str
         raw_reply,
         response_model,
         ttft_ms: None,
+        stream_delta_count: 0,
+        saw_reasoning_delta: false,
+        reasoning_preceded_ttft: false,
         duration_ms,
         output_tokens,
     })
@@ -1305,6 +1415,7 @@ mod tests {
         }
         assert!(state.raw_reply.contains("<svg/>"));
         assert_eq!(state.response_model.as_deref(), Some("deepseek-flash"));
+        assert!(state.ttft_ms.is_none());
         assert_eq!(state.output_tokens, Some(8192));
         assert_eq!(state.incomplete_reason.as_deref(), Some("max_output_tokens"));
     }
@@ -1320,5 +1431,181 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.raw_reply, "<svg><rect/></svg>");
+        assert!(state.ttft_ms.is_none());
+    }
+
+    #[test]
+    fn sse_event_parser_should_not_record_ttft_on_completion_or_non_stream_message_events() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+
+        let events = [
+            r#"{"type":"response.output_text.done","text":"<svg></svg>"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"<svg></svg>"}]}],"usage":{"output_tokens":500}}}"#,
+            r#"{"choices":[{"message":{"content":"<svg></svg>"}}]}"#,
+        ];
+
+        for raw in events {
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            apply_sse_event(&ev, started, &mut state).unwrap();
+        }
+        assert!(state.ttft_ms.is_none());
+        assert_eq!(state.stream_delta_count, 0);
+    }
+
+    #[test]
+    fn sse_event_parser_should_capture_ttft_on_reasoning_delta_and_extract_reasoning_tokens() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+
+        let events = [
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Plan SVG..."}"#,
+            r#"{"type":"response.output_text.delta","delta":"<svg>"}"#,
+            r#"{"type":"response.output_text.delta","delta":"</svg>"}"#,
+            r#"{"type":"response.completed","response":{"usage":{"output_tokens":4000,"output_tokens_details":{"reasoning_tokens":3000}}}}"#,
+        ];
+
+        for raw in events {
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            apply_sse_event(&ev, started, &mut state).unwrap();
+        }
+        assert!(state.ttft_ms.is_some());
+        assert!(state.saw_reasoning_delta);
+        assert!(!state.saw_reasoning_without_delta);
+        assert_eq!(state.stream_delta_count, 3);
+        assert_eq!(state.output_tokens, Some(4000));
+        assert_eq!(state.reasoning_tokens, Some(3000));
+    }
+
+    #[test]
+    fn sse_event_parser_should_flag_silent_reasoning_before_first_text_delta() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+
+        let events = [
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"<svg>"}"#,
+            r#"{"type":"response.output_text.delta","delta":"</svg>"}"#,
+            r#"{"type":"response.completed","response":{"usage":{"output_tokens":4000,"output_tokens_details":{"reasoning_tokens":3000}}}}"#,
+        ];
+
+        for raw in events {
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            apply_sse_event(&ev, started, &mut state).unwrap();
+        }
+        assert!(state.ttft_ms.is_some());
+        assert!(!state.saw_reasoning_delta);
+        assert!(state.saw_reasoning_without_delta);
+        assert_eq!(state.reasoning_tokens, Some(3000));
+    }
+
+    #[test]
+    fn sse_event_parser_should_track_chat_completions_reasoning_and_content_deltas() {
+        let started = Instant::now();
+        let mut state = SseParseState::default();
+
+        let events = [
+            r#"{"choices":[{"delta":{"reasoning_content":"Thinking..."}}]}"#,
+            r#"{"choices":[{"delta":{"content":"<svg>"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"</svg>"}}]}"#,
+        ];
+
+        for raw in events {
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            apply_sse_event(&ev, started, &mut state).unwrap();
+        }
+        assert!(state.ttft_ms.is_some());
+        assert!(state.saw_reasoning_delta);
+        assert_eq!(state.stream_delta_count, 3);
+        assert_eq!(state.raw_reply, "<svg></svg>");
+    }
+
+    #[test]
+    fn codex_cli_event_parser_should_extract_message_and_usage_without_fake_ttft() {
+        let mut streamed_text = String::new();
+        let mut response_model = None;
+        let mut output_tokens = None;
+        let mut cli_error = None;
+
+        let events = [
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"<!DOCTYPE html><html><body><svg/></body></html>"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":14543}}"#,
+        ];
+
+        for raw in events {
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            parse_codex_cli_event(
+                &ev,
+                &mut streamed_text,
+                &mut response_model,
+                &mut output_tokens,
+                &mut cli_error,
+            );
+        }
+
+        assert!(streamed_text.contains("<svg/>"));
+        assert_eq!(output_tokens, Some(14_543));
+        assert!(cli_error.is_none());
+
+        let record = build_record(
+            "run-1".to_owned(),
+            "official_account",
+            "acc-1",
+            "user@example.com",
+            "gpt-6.3-astra",
+            "medium",
+            DEFAULT_PELICAN_PROMPT,
+            "2026-12-28T00:00:00Z".to_owned(),
+            299_600,
+            Ok(StreamOutcome {
+                raw_reply: streamed_text,
+                response_model,
+                ttft_ms: None,
+                stream_delta_count: 0,
+                saw_reasoning_delta: false,
+                reasoning_preceded_ttft: false,
+                duration_ms: 299_600,
+                output_tokens,
+            }),
+        );
+        assert!(record.ttft_ms.is_none());
+        assert_eq!(record.tokens_per_second, Some(48.5));
+    }
+
+    #[test]
+    fn compute_tokens_per_second_should_use_stream_window_for_normal_streaming() {
+        let reply = "<svg>".repeat(800); // 4000 bytes, ~1000 visible tokens
+        let tps = compute_tokens_per_second(1000, &reply, 21_300, Some(1_200), 120, false, false);
+        assert_eq!(tps, Some(49.8));
+    }
+
+    #[test]
+    fn compute_tokens_per_second_should_use_stream_window_when_reasoning_streamed_from_ttft() {
+        let reply = "<svg>".repeat(800);
+        let tps = compute_tokens_per_second(4000, &reply, 80_100, Some(1_500), 300, true, false);
+        assert_eq!(tps, Some(50.9));
+    }
+
+    #[test]
+    fn compute_tokens_per_second_should_fall_back_to_total_duration_after_silent_reasoning() {
+        let reply = "<svg>".repeat(800);
+        // Without this guard, 4000 / (80.1 - 60.1) would inflate to 200.0 tok/s.
+        let tps = compute_tokens_per_second(4000, &reply, 80_100, Some(60_100), 120, false, true);
+        assert_eq!(tps, Some(49.9));
+    }
+
+    #[test]
+    fn compute_tokens_per_second_should_fall_back_when_hidden_reasoning_exceeds_reply_bytes() {
+        let reply = "<svg>".repeat(500); // 2500 bytes
+        // Relay stripped reasoning events and usage details, yet billed 12000 output tokens.
+        let tps = compute_tokens_per_second(12_000, &reply, 240_000, Some(220_000), 80, false, false);
+        assert_eq!(tps, Some(50.0));
+    }
+
+    #[test]
+    fn compute_tokens_per_second_should_fall_back_for_single_chunk_buffered_delta() {
+        let reply = "<svg>".repeat(800);
+        let tps = compute_tokens_per_second(1000, &reply, 20_000, Some(19_800), 1, false, false);
+        assert_eq!(tps, Some(50.0));
     }
 }
