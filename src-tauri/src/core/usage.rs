@@ -561,7 +561,7 @@ fn resolve_source_display_label(
             if let Some(name) = provider_names.get(source_key) {
                 return name.clone();
             }
-            if source_key == "switchyard_gateway" {
+            if crate::adapters::codex::gateway::is_switchyard_gateway_slug(source_key) {
                 return "Switchyard".to_owned();
             }
             if source_key == "magpie" {

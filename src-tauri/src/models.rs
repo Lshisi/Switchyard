@@ -350,6 +350,8 @@ pub struct SwitchAccountResult {
     pub accounts: Vec<AccountSummary>,
     pub reload: CodexReloadResult,
     pub backups: Vec<ConfigBackupRecord>,
+    #[serde(default)]
+    pub migrated_threads: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +373,8 @@ pub struct ApplyProviderResult {
     pub codex_active_provider: Option<String>,
     pub reload: CodexReloadResult,
     pub backups: Vec<ConfigBackupRecord>,
+    #[serde(default)]
+    pub migrated_threads: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

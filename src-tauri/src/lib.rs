@@ -15,7 +15,7 @@ use crate::adapters::antigravity::oauth::PendingAntigravityOAuth;
 use crate::adapters::codex::auth_store::{
     default_codex_home, detect_codex_active_mode, CodexActiveMode,
 };
-use crate::adapters::codex::gateway::{GatewayRuntime, SWITCHYARD_GATEWAY_PROVIDER_SLUG};
+use crate::adapters::codex::gateway::{is_switchyard_gateway_slug, GatewayRuntime};
 use crate::adapters::codex::oauth::{AccountRefreshGate, PendingOAuthLogin};
 use crate::commands::{
     auto_refresh_stale_quotas, refresh_gateway_routes, AppState, AutoRefreshScope, CoreState,
@@ -71,7 +71,7 @@ pub fn run() {
             let should_autostart_gateway = matches!(
                 detect_codex_active_mode(&default_codex_home()),
                 CodexActiveMode::Provider { provider_slug }
-                    if provider_slug == SWITCHYARD_GATEWAY_PROVIDER_SLUG
+                    if is_switchyard_gateway_slug(&provider_slug)
             );
 
             app.manage(AppState {

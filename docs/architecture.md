@@ -21,7 +21,7 @@ src-tauri/src/
 ├── lib.rs                   # Tauri builder, startup setup, window events, `generate_handler![]`
 ├── commands/                # Thin Tauri IPC command handlers grouped by domain
 ├── adapters/
-│   ├── codex/               # auth_store, oauth, quota, app_server reload, relay, 127.0.0.1 gateway, instances, pelican
+│   ├── codex/               # auth_store, oauth, quota, app_server reload, relay, 127.0.0.1 gateway, thread_migration, instances, pelican
 │   └── antigravity/         # credential switch, oauth, process relaunch, quota (`agy usage --json`), cli_install
 ├── core/
 │   ├── db.rs                # SQLite schema, migrations, accounts/providers/models/backups/logs
@@ -41,7 +41,8 @@ src-tauri/src/
 1. **Zero-Proxy Official Policy**:
    - Official Codex accounts switch `~/.codex/auth.json` (and official mode in `config.toml`) directly, reload `codex app-server`, and run quota/Pelican checks via native official pathways.
    - Official Antigravity accounts switch native credentials, cleanly relaunch Antigravity Desktop, and query quotas via isolated `agy usage --json`.
-   - The local `127.0.0.1` gateway (`adapters/codex/gateway.rs`) is used **exclusively** when the user activates multi-provider third-party relay mode.
+   - The local `127.0.0.1` gateway (`adapters/codex/gateway.rs`) is used **exclusively** when the user activates multi-provider third-party relay mode (6-byte slug `swyard`, with legacy `switchyard_gateway` recognition).
+   - **Zero-Byte-Shift Codex Thread Migration (`adapters/codex/thread_migration.rs`)**: Switching between Official (`openai`) and Relay (`swyard`) migrates Switchyard/official Codex threads in both `state_<N>.sqlite` (`threads.model_provider`) and rollout JSONL line 0 (`session_meta.payload.model_provider`) while leaving unrelated third-party provider threads (e.g. `magpie`) untouched. Because `history_mode = "paginated"` stores absolute byte offsets in `thread_history_1.sqlite`, `swyard` matches `"openai"`'s exact 6-byte length (and shrinking legacy `switchyard_*` slugs pads with ASCII spaces) so line 0 is rewritten in-place with 0-byte shift. Returning to Official also clears relay-prefixed `<prefix>/<model>` slugs in `config.toml` and migrated `threads.model`.
 2. **Encrypted LocalVault (`core/vault.rs`)**:
    - All secrets (OAuth blobs, provider API keys, account passwords, 2FA TOTP seeds, LAN peer shared keys) are stored as AES-256-GCM envelopes under `<app_data_dir>/vault/`.
    - Uses a single 32-byte master key (`0600` local `vault.key` by default to eliminate macOS Keychain prompt storms; optional OS keyring toggle in settings).

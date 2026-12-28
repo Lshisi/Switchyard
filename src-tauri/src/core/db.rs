@@ -198,6 +198,14 @@ CREATE TABLE IF NOT EXISTS pelican_runs (
     tokens_per_second REAL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS codex_thread_migrations (
+    thread_id TEXT PRIMARY KEY,
+    original_provider TEXT NOT NULL,
+    current_provider TEXT NOT NULL,
+    rollout_path TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 pub struct Database {
@@ -1959,6 +1967,41 @@ impl Database {
 
     pub fn clear_pelican_runs(&self) -> AppResult<()> {
         self.conn.execute("DELETE FROM pelican_runs", [])?;
+        Ok(())
+    }
+
+    pub fn upsert_codex_thread_migration(
+        &self,
+        thread_id: &str,
+        original_provider: &str,
+        current_provider: &str,
+        rollout_path: &str,
+    ) -> AppResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO codex_thread_migrations (
+                thread_id, original_provider, current_provider, rollout_path, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                current_provider = excluded.current_provider,
+                rollout_path = excluded.rollout_path,
+                updated_at = excluded.updated_at",
+            params![
+                thread_id,
+                original_provider,
+                current_provider,
+                rollout_path,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_codex_thread_returned_official(&self, thread_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM codex_thread_migrations WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
         Ok(())
     }
 }

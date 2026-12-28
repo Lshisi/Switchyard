@@ -130,6 +130,15 @@ pub fn render_codex_official_toml(existing_toml: &str) -> AppResult<String> {
     root.remove("openai_base_url");
     root.remove("forced_login_method");
     root.remove("model_catalog_json");
+    // Strip routed relay model slugs (e.g. `sadai/gpt-6.3-astra`) so official ChatGPT mode
+    // never sends an invalid prefixed slug to OpenAI.
+    if root
+        .get("model")
+        .and_then(Item::as_str)
+        .is_some_and(|m| m.contains('/'))
+    {
+        root.remove("model");
+    }
     Ok(doc.to_string())
 }
 
@@ -199,6 +208,22 @@ pub fn render_codex_provider_toml(
             entry.insert("experimental_bearer_token", value(token));
         }
         providers_table.insert(patch.provider_slug, Item::Table(entry));
+
+        // Keep legacy `[model_providers.switchyard_gateway]` in sync if present from v0.1.x so
+        // any unmigrated/locked legacy thread still points at the active local gateway port/token.
+        if patch.provider_slug == "swyard" {
+            if let Some(legacy_tbl) = providers_table
+                .get_mut("switchyard_gateway")
+                .and_then(Item::as_table_mut)
+            {
+                legacy_tbl.insert("base_url", value(patch.base_url));
+                legacy_tbl.insert("wire_api", value(patch.wire_api));
+                legacy_tbl.insert("requires_openai_auth", value(false));
+                if let Some(token) = patch.bearer_token.filter(|t| !t.trim().is_empty()) {
+                    legacy_tbl.insert("experimental_bearer_token", value(token));
+                }
+            }
+        }
     }
 
     Ok(doc.to_string())
@@ -225,7 +250,7 @@ args = ["-y", "example-mcp"]
                 provider_name: "My Relay",
                 base_url: "https://relay.example.test/v1",
                 wire_api: "responses",
-                model_id: "gpt-5.3-codex",
+                model_id: "sadai/gpt-5.3-codex",
                 catalog_json_path: Some("/tmp/catalog.json"),
                 bearer_token: None,
             },
@@ -242,6 +267,7 @@ args = ["-y", "example-mcp"]
         assert!(restored_official.contains("[mcp_servers.local]"));
         assert!(!restored_official.contains("model_provider = \"switchyard_relay\""));
         assert!(!restored_official.contains("model_catalog_json"));
+        assert!(!restored_official.contains("sadai/gpt-5.3-codex"));
     }
 
     #[test]

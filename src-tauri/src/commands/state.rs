@@ -11,8 +11,7 @@ use crate::adapters::codex::auth_store::{
     CODEX_VAULT_CREDENTIAL_KIND,
 };
 use crate::adapters::codex::gateway::{
-    build_provider_prefixes, GatewayProviderRoute, GatewayRuntime,
-    SWITCHYARD_GATEWAY_PROVIDER_SLUG,
+    build_provider_prefixes, is_switchyard_gateway_slug, GatewayProviderRoute, GatewayRuntime,
 };
 use crate::adapters::codex::oauth::{refresh_codex_tokens, AccountRefreshGate, PendingOAuthLogin};
 use crate::adapters::codex::quota::{fetch_codex_usage, QuotaFetchError};
@@ -94,7 +93,7 @@ pub(crate) fn is_codex_gateway_active(codex_home: &Path) -> bool {
     matches!(
         detect_codex_active_mode(codex_home),
         CodexActiveMode::Provider { provider_slug }
-            if provider_slug == SWITCHYARD_GATEWAY_PROVIDER_SLUG
+            if is_switchyard_gateway_slug(&provider_slug)
     )
 }
 

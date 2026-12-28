@@ -259,7 +259,10 @@ export function TrayPopover() {
 
     let relayLabel: string | null = null;
     if (data.codexActiveMode === "provider") {
-      if (data.codexActiveProvider === "switchyard_gateway") {
+      if (
+        data.codexActiveProvider === "swyard" ||
+        data.codexActiveProvider === "switchyard_gateway"
+      ) {
         const cnt = data.providers.filter(
           (p) => p.enabled && p.wireApi.toLowerCase() === "responses",
         ).length;

@@ -243,6 +243,7 @@ export interface SwitchAccountResult {
   accounts: AccountSummary[];
   reload: CodexReloadResult;
   backups: ConfigBackupRecord[];
+  migratedThreads?: number;
 }
 
 export interface ConnectivityTestResult {
@@ -260,6 +261,7 @@ export interface ApplyProviderResult {
   codexActiveProvider: string | null;
   reload: CodexReloadResult;
   backups: ConfigBackupRecord[];
+  migratedThreads?: number;
 }
 
 export interface SyncProviderModelsResult {

@@ -6,3 +6,4 @@ pub mod oauth;
 pub mod pelican;
 pub mod quota;
 pub mod relay;
+pub mod thread_migration;

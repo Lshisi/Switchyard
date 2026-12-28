@@ -22,6 +22,7 @@ use crate::adapters::codex::auth_store::{
 use crate::adapters::codex::relay::{
     sync_model_catalog_to_codex_home_with_cache, SWITCHYARD_MODEL_CATALOG_FILENAME,
 };
+use crate::adapters::codex::thread_migration::migrate_codex_threads_to_official;
 use crate::core::atomic_config::{
     create_config_backup, render_codex_official_toml, write_config_atomic,
 };
@@ -243,7 +244,7 @@ pub async fn switch_codex_official_account(
     let blob = ensure_fresh_codex_credential(&state, &account_id, false).await?;
     let codex_home = default_codex_home();
 
-    let allow_win_reopen = {
+    let (migration, allow_win_reopen) = {
         let guard = lock_state(&state)?;
         let config_path = codex_home.join("config.toml");
         let had_switchyard_catalog = config_path
@@ -291,19 +292,29 @@ pub async fn switch_codex_official_account(
                 Some(&cache_file),
             );
         }
-        guard.db.get_settings()?.windows_auto_reopen_codex
+        let migration =
+            migrate_codex_threads_to_official(&codex_home, &guard.db).unwrap_or_default();
+        (migration, guard.db.get_settings()?.windows_auto_reopen_codex)
     };
 
     let reload = reload_codex_app_server(allow_win_reopen).await;
 
     let (accounts, backups) = {
         let guard = lock_state(&state)?;
+        let log_detail = if migration.migrated > 0 || migration.skipped > 0 {
+            Some(format!(
+                "已迁回 {} 个旧会话（跳过 {}）",
+                migration.migrated, migration.skipped
+            ))
+        } else {
+            None
+        };
         let _ = guard.db.append_log(
             "switch",
             &blob.email,
             "switch_codex_official",
             &reload.status,
-            None,
+            log_detail.as_deref(),
         );
         let (accounts, _, _) = decorate_accounts_with_agy(
             guard.db.list_accounts()?,
@@ -318,6 +329,7 @@ pub async fn switch_codex_official_account(
         accounts,
         reload,
         backups,
+        migrated_threads: migration.migrated,
     })
 }
 
@@ -536,6 +548,7 @@ pub async fn switch_antigravity_account(
         accounts,
         reload,
         backups,
+        migrated_threads: 0,
     })
 }
 

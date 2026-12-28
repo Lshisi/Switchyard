@@ -5,13 +5,14 @@ use uuid::Uuid;
 
 use crate::adapters::codex::app_server::reload_codex_app_server;
 use crate::adapters::codex::auth_store::default_codex_home;
-use crate::adapters::codex::gateway::SWITCHYARD_GATEWAY_PROVIDER_SLUG;
+use crate::adapters::codex::gateway::is_switchyard_gateway_slug;
 use crate::adapters::codex::relay::{
     apply_gateway_to_codex_home, apply_provider_to_codex_home, fetch_official_codex_models,
     fetch_provider_models, provider_toml_slug, sync_gateway_catalog_to_codex_home,
     sync_model_catalog_to_codex_home_with_cache, test_official_account_connectivity,
     test_provider_connectivity, test_raw_provider_connectivity,
 };
+use crate::adapters::codex::thread_migration::migrate_codex_threads_to_relay;
 use crate::core::atomic_config::{create_config_backup, write_config_atomic};
 use crate::core::probe::probe_local_environment;
 use crate::error::{AppError, AppResult};
@@ -97,7 +98,7 @@ pub async fn apply_codex_relay_mode(
     let codex_home = default_codex_home();
     let port = state.gateway_runtime.ensure_started().await?;
 
-    let (enabled_count, allow_win_reopen) = {
+    let (enabled_count, migration, allow_win_reopen) = {
         let guard = lock_state(&state)?;
         let token = refresh_gateway_routes(&guard.db, &guard.vault, &state.gateway_runtime)?;
         let providers = guard.db.list_providers()?;
@@ -131,8 +132,10 @@ pub async fn apply_codex_relay_mode(
             &all_models,
             Some(&cache_file),
         )?;
+        let migration = migrate_codex_threads_to_relay(&codex_home, &guard.db).unwrap_or_default();
         (
             enabled_cnt,
+            migration,
             guard.db.get_settings()?.windows_auto_reopen_codex,
         )
     };
@@ -141,12 +144,20 @@ pub async fn apply_codex_relay_mode(
 
     let (accounts, providers, active_slug, backups) = {
         let guard = lock_state(&state)?;
+        let log_detail = if migration.migrated > 0 || migration.skipped > 0 {
+            Some(format!(
+                "已同步迁移 {} 个旧会话（跳过 {}）",
+                migration.migrated, migration.skipped
+            ))
+        } else {
+            None
+        };
         let _ = guard.db.append_log(
             "provider_apply",
             &format!("Switchyard ({enabled_count} 个已启用 · 127.0.0.1:{port})"),
             "apply_codex_relay_mode",
             &reload.status,
-            None,
+            log_detail.as_deref(),
         );
         let (accounts, _, active_slug) = decorate_accounts_with_agy(
             guard.db.list_accounts()?,
@@ -164,6 +175,7 @@ pub async fn apply_codex_relay_mode(
         codex_active_provider: active_slug,
         reload,
         backups,
+        migrated_threads: migration.migrated,
     })
 }
 
@@ -242,6 +254,7 @@ pub async fn apply_codex_provider(
         codex_active_provider: active_slug,
         reload,
         backups,
+        migrated_threads: 0,
     })
 }
 
@@ -533,7 +546,7 @@ pub fn update_provider(
 
     let _ = refresh_gateway_routes(&guard.db, &guard.vault, &state.gateway_runtime);
     let (_, _, active_slug) = decorate_accounts(Vec::new());
-    if active_slug.as_deref() == Some(SWITCHYARD_GATEWAY_PROVIDER_SLUG) {
+    if active_slug.as_deref().is_some_and(is_switchyard_gateway_slug) {
         let all_providers = guard.db.list_providers()?;
         let all_models = guard.db.list_models()?;
         let cache_file = guard.app_data_dir.join("codex-official-models.cache.json");

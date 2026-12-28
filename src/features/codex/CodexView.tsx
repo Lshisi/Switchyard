@@ -108,7 +108,9 @@ export function CodexView({
   const enabledRelayProviders = providers.filter(
     (p) => p.enabled && p.wireApi === "responses",
   );
-  const isRelayGatewayActive = codexActiveProvider === "switchyard_gateway";
+  const isRelayGatewayActive =
+    codexActiveProvider === "swyard" ||
+    codexActiveProvider === "switchyard_gateway";
 
   const handleDiscoverLocal = async () => {
     setDiscovering(true);
@@ -139,7 +141,13 @@ export function CodexView({
       onProvidersChange(updatedProviders);
       onRefreshLogs();
       setReloadAlert(res.reload.needsManualRestart ? res.reload : null);
-      onNotify(`已切至 ${maskEmail(acc.email, masked)} · ${res.reload.message}`);
+      const migratedNote =
+        res.migratedThreads && res.migratedThreads > 0
+          ? `（已迁回 ${res.migratedThreads} 个旧会话）`
+          : "";
+      onNotify(
+        `已切至 ${maskEmail(acc.email, masked)}${migratedNote} · ${res.reload.message}`,
+      );
     } catch (err) {
       onNotify(String(err));
     } finally {
@@ -157,8 +165,12 @@ export function CodexView({
       onBackupsChange(res.backups);
       onRefreshLogs();
       setReloadAlert(res.reload.needsManualRestart ? res.reload : null);
+      const migratedNote =
+        res.migratedThreads && res.migratedThreads > 0
+          ? `，已同步迁移 ${res.migratedThreads} 个旧会话`
+          : "";
       onNotify(
-        `已切至中转模式（聚合 ${enabledRelayProviders.length} 个已启用中转站）· ${res.reload.message}`,
+        `已切至中转模式（聚合 ${enabledRelayProviders.length} 个已启用中转站${migratedNote}）· ${res.reload.message}`,
       );
     } catch (err) {
       onNotify(String(err));

@@ -22,7 +22,16 @@ use crate::adapters::codex::oauth::{codex_user_agent, CODEX_ORIGINATOR};
 use crate::error::{AppError, AppResult};
 use crate::models::{ModelCatalogEntry, ProviderSummary};
 
-pub const SWITCHYARD_GATEWAY_PROVIDER_SLUG: &str = "switchyard_gateway";
+/// 6-byte gateway provider slug matching the exact byte length of `"openai"`, so Codex
+/// `history_mode = "paginated"` rollout `session_meta` headers can be migrated in-place
+/// with zero byte-offset shift.
+pub const SWITCHYARD_GATEWAY_PROVIDER_SLUG: &str = "swyard";
+/// Legacy gateway provider slug written by v0.1.x releases; still recognized for seamless upgrade.
+pub const LEGACY_SWITCHYARD_GATEWAY_PROVIDER_SLUG: &str = "switchyard_gateway";
+
+pub fn is_switchyard_gateway_slug(slug: &str) -> bool {
+    slug == SWITCHYARD_GATEWAY_PROVIDER_SLUG || slug == LEGACY_SWITCHYARD_GATEWAY_PROVIDER_SLUG
+}
 pub const DEFAULT_GATEWAY_PORT: u16 = 3456;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(600);
 
