@@ -77,9 +77,12 @@ export function AutomationView({
         onNotify(outcomes[0]?.reason ?? "当前没有需要预热的账号");
       } else {
         const first = triggered[0];
+        const cleanErr = first.error
+          ?.replace(/^(参数无效|未找到|配置错误)\s*[:：]\s*/, "")
+          .trim();
         onNotify(
-          first.error
-            ? `预热失败 (${maskEmail(first.email, masked)}): ${first.error}`
+          cleanErr
+            ? `预热失败 (${maskEmail(first.email, masked)}): ${cleanErr}`
             : `已预热 ${maskEmail(first.email, masked)} · ${first.reason}`,
         );
       }

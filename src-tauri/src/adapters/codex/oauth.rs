@@ -252,6 +252,10 @@ fn detected_codex_client_version() -> &'static str {
     })
 }
 
+pub fn codex_client_version() -> &'static str {
+    detected_codex_client_version()
+}
+
 pub fn codex_user_agent() -> String {
     format!(
         "{}/{} ({}; {})",

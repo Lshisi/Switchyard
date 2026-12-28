@@ -25,5 +25,6 @@ pub use warmup::AccountWarmupStatus;
 
 pub(crate) use quota_scheduler::refresh_single_antigravity_quota_inner;
 pub(crate) use state::{
-    decorate_accounts_with_agy, lock_state, refresh_single_codex_quota,
+    decorate_accounts_with_agy, ensure_fresh_codex_credential, lock_state,
+    refresh_single_codex_quota,
 };

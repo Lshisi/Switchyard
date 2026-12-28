@@ -9,7 +9,9 @@ use crate::adapters::codex::auth_store::{
     CodexCredentialBlob, CODEX_VAULT_CREDENTIAL_KIND,
 };
 use crate::adapters::codex::quota::fetch_codex_usage;
-use crate::commands::{auto_refresh_stale_quotas, AppState, AutoRefreshScope};
+use crate::commands::{
+    auto_refresh_stale_quotas, ensure_fresh_codex_credential, AppState, AutoRefreshScope,
+};
 use crate::core::atomic_config::create_config_backup;
 use crate::core::warmup::{
     compute_next_idle_retry, evaluate_codex_warmup, send_codex_warmup_ping, WarmupWindowRecord,
@@ -62,7 +64,7 @@ async fn run_scheduled_tick(app: &AppHandle) {
         return;
     };
 
-    let (settings, codex_accounts) = {
+    let (settings, codex_accounts, official_models, cache_path) = {
         let Ok(guard) = state.core.lock() else {
             return;
         };
@@ -76,7 +78,15 @@ async fn run_scheduled_tick(app: &AppHandle) {
             .into_iter()
             .filter(|a| a.platform == PlatformKind::Codex && a.enabled && a.has_oauth_credential)
             .collect();
-        (settings, codex)
+        let official_models = guard
+            .db
+            .list_models()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.source_type == "official")
+            .collect::<Vec<_>>();
+        let cache_path = guard.app_data_dir.join("codex-official-models.cache.json");
+        (settings, codex, official_models, cache_path)
     };
 
     if codex_accounts.is_empty() {
@@ -122,22 +132,11 @@ async fn run_scheduled_tick(app: &AppHandle) {
                 continue;
             }
 
-            let blob_opt: Option<CodexCredentialBlob> = state
-                .core
-                .lock()
-                .ok()
-                .and_then(|g| {
-                    let (_, cred_ref) = g.db.get_account_credential_meta(&acc.id).ok()?;
-                    g.vault
-                        .unseal(&cred_ref?, CODEX_VAULT_CREDENTIAL_KIND)
-                        .ok()
-                        .flatten()
-                });
-            let Some(blob) = blob_opt else {
+            let Ok(blob) = ensure_fresh_codex_credential(&state, &acc.id, false).await else {
                 continue;
             };
 
-            let res = send_codex_warmup_ping(&blob).await;
+            let res = send_codex_warmup_ping(&blob, &official_models, Some(&cache_path)).await;
             let mut next_state = prev_state.unwrap_or_else(|| WarmupWindowRecord {
                 account_id: acc.id.clone(),
                 window_name: "5h".to_owned(),
@@ -146,28 +145,19 @@ async fn run_scheduled_tick(app: &AppHandle) {
 
             match res {
                 Ok(()) => {
-                    next_state.warmed_at = Some(now.to_rfc3339());
-                    next_state.last_resets_at =
-                        acc.quota.as_ref().and_then(|q| q.hourly_reset_at.clone());
-                    if let Some(dk) = decision.daily_key {
-                        next_state.last_daily_key = Some(dk);
-                    }
-                    next_state.pending = false;
-                    next_state.failed_count = 0;
-                    next_state.idle_retries += 1;
-                    next_state.next_retry_at =
-                        Some(compute_next_idle_retry(next_state.idle_retries, now));
-                    if let Ok(g) = state.core.lock() {
-                        let _ = g.db.save_warmup_window_state(&next_state);
-                        let _ = g.db.append_log(
-                            "warmup",
-                            &acc.email,
-                            &format!("定时预热: {}", decision.reason),
-                            "ok",
-                            None,
-                        );
-                    }
+                    let prev_reset_at = acc.quota.as_ref().and_then(|q| q.hourly_reset_at.clone());
+                    let mut fresh_rem: Option<i32> = None;
+                    let mut fresh_reset_at = prev_reset_at.clone();
+
                     if let Ok(usage) = fetch_codex_usage(&blob).await {
+                        if let Some(w5) = usage.windows.iter().find(|w| w.window_type == "5h") {
+                            fresh_rem = Some(
+                                (w5.remaining_ratio * 100.0).round().clamp(0.0, 100.0) as i32,
+                            );
+                            if w5.reset_at.is_some() {
+                                fresh_reset_at = w5.reset_at.clone();
+                            }
+                        }
                         if let Ok(g) = state.core.lock() {
                             let _ = g.db.save_codex_quota_snapshots(
                                 &acc.id,
@@ -179,9 +169,47 @@ async fn run_scheduled_tick(app: &AppHandle) {
                         }
                         crate::refresh_tray_menu(app);
                     }
+
+                    let window_activated = fresh_rem.is_some_and(|r| r < 100)
+                        || fresh_reset_at.as_deref().is_some_and(|iso| {
+                            chrono::DateTime::parse_from_rfc3339(iso)
+                                .is_ok_and(|dt| dt.with_timezone(&Utc) > now)
+                                && fresh_reset_at != prev_reset_at
+                        });
+
+                    next_state.warmed_at = Some(now.to_rfc3339());
+                    next_state.last_resets_at = fresh_reset_at;
+                    if let Some(dk) = decision.daily_key {
+                        next_state.last_daily_key = Some(dk);
+                    }
+                    next_state.pending = false;
+                    next_state.failed_count = 0;
+                    if window_activated {
+                        next_state.idle_retries = 0;
+                        next_state.next_retry_at = None;
+                    } else {
+                        next_state.idle_retries += 1;
+                        next_state.next_retry_at =
+                            Some(compute_next_idle_retry(next_state.idle_retries, now));
+                    }
+                    if let Ok(g) = state.core.lock() {
+                        let _ = g.db.save_warmup_window_state(&next_state);
+                        let _ = g.db.append_log(
+                            "warmup",
+                            &acc.email,
+                            &format!("定时预热: {}", decision.reason),
+                            "ok",
+                            None,
+                        );
+                    }
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
+                    let err_msg = err
+                        .to_string()
+                        .trim_start_matches("参数无效:")
+                        .trim_start_matches("未找到:")
+                        .trim()
+                        .to_owned();
                     next_state.pending = true;
                     next_state.failed_count += 1;
                     next_state.next_retry_at =

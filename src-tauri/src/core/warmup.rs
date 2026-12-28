@@ -1,21 +1,36 @@
+use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveTime, TimeZone, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
 
-use crate::adapters::codex::auth_store::CodexCredentialBlob;
-use crate::adapters::codex::oauth::{codex_user_agent, CODEX_ORIGINATOR};
+use crate::adapters::codex::auth_store::{write_codex_auth_at, CodexCredentialBlob};
+use crate::adapters::codex::oauth::{codex_client_version, codex_user_agent, CODEX_ORIGINATOR};
+use crate::adapters::codex::pelican::resolve_official_codex_cli;
+use crate::adapters::codex::relay::fetch_official_codex_models;
 use crate::error::{AppError, AppResult};
-use crate::models::{AccountSummary, AppSettings};
+use crate::models::{AccountSummary, AppSettings, ModelCatalogEntry};
 
 pub const WARM_MAX_TRIES: i64 = 3;
 pub const WARM_RETRY_BASE_SECS: i64 = 15 * 60;
 pub const WARM_RETRY_MAX_SECS: i64 = 4 * 3600;
 const DAILY_SLACK_SECS: i64 = 30 * 60;
+const WARM_IDLE_SLACK_SECS: i64 = 10 * 60;
 const FIVE_HOURS_SECS: i64 = 5 * 3600;
 const WARMUP_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+const WARMUP_CLI_TIMEOUT: Duration = Duration::from_secs(45);
+const WARMUP_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const WARMUP_MAX_DRAIN_BYTES: usize = 1024 * 1024;
+const WARMUP_PROMPT: &str = "hi";
+const FALLBACK_CODEX_INSTRUCTIONS: &str =
+    "You are Codex, an expert software engineering assistant.";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,16 +215,27 @@ pub fn compute_next_idle_retry(idle_retries: i64, now_utc: DateTime<Utc>) -> Str
     (now_utc + chrono::Duration::seconds(secs)).to_rfc3339()
 }
 
+/// Checks whether the 5h window is still idle (unstarted or expired), matching Magpie's
+/// `idle(w, now)` rule: `used == 0%` AND (`reset_at` unknown, already passed, or floating
+/// within `warmSlack` of a full 5h span). A 0%-rounded window whose `reset_at` is actively
+/// counting down (`0 < reset_at - now < 5h - 10m`) is treated as already started.
 fn is_window_idle(remaining_pct: Option<i32>, reset_at_iso: Option<&str>, now_utc: DateTime<Utc>) -> bool {
-    if let Some(iso) = reset_at_iso {
-        if let Ok(reset_dt) = DateTime::parse_from_rfc3339(iso) {
-            if reset_dt.with_timezone(&Utc) <= now_utc {
-                return true;
-            }
+    if let Some(rem) = remaining_pct {
+        if rem < 100 {
+            return false;
         }
     }
-    // 100% remaining (0% used) or not yet started
-    remaining_pct.map_or(true, |p| p >= 100)
+    let Some(iso) = reset_at_iso else {
+        return true;
+    };
+    let Ok(reset_dt) = DateTime::parse_from_rfc3339(iso) else {
+        return true;
+    };
+    let until_reset_secs = reset_dt
+        .with_timezone(&Utc)
+        .signed_duration_since(now_utc)
+        .num_seconds();
+    until_reset_secs <= 0 || until_reset_secs >= FIVE_HOURS_SECS - WARM_IDLE_SLACK_SECS
 }
 
 fn compute_due_daily_key(daily_hhmm: &str, now_utc: DateTime<Utc>) -> Option<String> {
@@ -248,13 +274,463 @@ fn is_held_for_daily_start(daily_hhmm: &str, now_utc: DateTime<Utc>) -> bool {
     until_secs > 0 && until_secs < FIVE_HOURS_SECS
 }
 
-/// Sends a minimal single-token official request to start the account's rolling window timer.
-pub async fn send_codex_warmup_ping(blob: &CodexCredentialBlob) -> AppResult<()> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| AppError::InvalidInput(format!("创建预热 HTTP 客户端失败: {e}")))?;
+/// Ranks official Codex model slugs for minimal-cost warmup, preferring lightweight tiers
+/// (`luna` / `mini` / `spark`) over mid-tier (`sol` / `terra`) and general flagship models.
+pub fn pick_warmup_model_candidates(official_models: &[ModelCatalogEntry]) -> Vec<String> {
+    let items: Vec<(&str, i64)> = official_models
+        .iter()
+        .filter(|m| m.source_type == "official" && m.available && m.visible)
+        .map(|m| (m.model_id.as_str(), m.sort_order))
+        .collect();
+    rank_warmup_slugs(items)
+}
 
+fn rank_warmup_slugs(mut items: Vec<(&str, i64)>) -> Vec<String> {
+    items.sort_by_key(|(_, order)| *order);
+
+    let mut ranked: Vec<String> = Vec::new();
+    let mut push_unique = |slug: &str| {
+        let trimmed = slug.trim();
+        if !trimmed.is_empty() && !ranked.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+            ranked.push(trimmed.to_owned());
+        }
+    };
+
+    for &(slug, _) in &items {
+        let lower = slug.to_ascii_lowercase();
+        if lower.contains("luna") || lower.contains("mini") || lower.contains("spark") {
+            push_unique(slug);
+        }
+    }
+    for &(slug, _) in &items {
+        let lower = slug.to_ascii_lowercase();
+        if lower.contains("sol") || lower.contains("terra") {
+            push_unique(slug);
+        }
+    }
+    for &(slug, _) in &items {
+        push_unique(slug);
+    }
+    ranked
+}
+
+fn load_cached_official_model_slugs(cache_path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(cache_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let items: Vec<(&str, i64)> = arr
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let slug = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let hidden = item
+                .get("visibility")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("hide"));
+            if hidden {
+                return None;
+            }
+            let priority = item
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or(idx as i64);
+            Some((slug, priority))
+        })
+        .collect();
+    rank_warmup_slugs(items)
+}
+
+struct WarmupCatalogContext {
+    candidates: Vec<String>,
+    instructions_by_slug: std::collections::HashMap<String, String>,
+}
+
+fn parse_official_instructions_map(bytes: &[u8]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return map;
+    };
+    let Some(arr) = val.get("models").and_then(Value::as_array) else {
+        return map;
+    };
+    for item in arr {
+        let Some(slug) = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let prompt = item
+            .pointer("/model_messages/instructions_template")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("base_instructions")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(p) = prompt {
+            map.insert(slug.to_ascii_lowercase(), p.to_owned());
+        }
+    }
+    map
+}
+
+async fn resolve_warmup_catalog_context(
+    blob: &CodexCredentialBlob,
+    official_models: &[ModelCatalogEntry],
+    official_cache_path: Option<&Path>,
+) -> WarmupCatalogContext {
+    let mut candidates = pick_warmup_model_candidates(official_models);
+    let mut instructions_by_slug = official_cache_path
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| parse_official_instructions_map(&bytes))
+        .unwrap_or_default();
+
+    if candidates.is_empty() {
+        if let Some(cache_path) = official_cache_path {
+            candidates = load_cached_official_model_slugs(cache_path);
+        }
+    }
+
+    if candidates.is_empty() || instructions_by_slug.is_empty() {
+        if let Ok((fetched, raw_bytes)) = fetch_official_codex_models(blob, None).await {
+            if candidates.is_empty() {
+                let items: Vec<(&str, i64)> = fetched
+                    .iter()
+                    .filter(|m| m.visible)
+                    .map(|m| (m.slug.as_str(), m.priority))
+                    .collect();
+                candidates = rank_warmup_slugs(items);
+            }
+            if instructions_by_slug.is_empty() {
+                instructions_by_slug = parse_official_instructions_map(&raw_bytes);
+            }
+        }
+    }
+
+    WarmupCatalogContext {
+        candidates,
+        instructions_by_slug,
+    }
+}
+
+fn build_warmup_http_payload(model: &str, instructions: &str, session_id: &str) -> Value {
+    // Matches Magpie's `warmCodex` + `codexBodyOf` schema for `chatgpt.com/backend-api/codex/responses`:
+    // omits `max_output_tokens` (rejected with HTTP 400), sends the model's official instructions,
+    // `type: "message"` user input, low reasoning effort, `store: false`, `stream: true`.
+    let clean_instructions = if instructions.trim().is_empty() {
+        FALLBACK_CODEX_INSTRUCTIONS
+    } else {
+        instructions
+    };
+    serde_json::json!({
+        "model": model,
+        "instructions": clean_instructions,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": WARMUP_PROMPT}]
+        }],
+        "reasoning": { "effort": "low" },
+        "store": false,
+        "stream": true,
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "text": { "verbosity": "medium" },
+        "prompt_cache_key": session_id
+    })
+}
+
+fn extract_upstream_error_message(body: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = val
+            .pointer("/error/message")
+            .or_else(|| val.pointer("/detail/message"))
+            .or_else(|| val.get("detail"))
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(msg.chars().take(180).collect());
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        None
+    } else {
+        Some(trimmed.chars().take(180).collect())
+    }
+}
+
+/// Sends a minimal official request to start the account's rolling 5h window timer.
+/// Follows `yetone/magpie`'s `codex_warmup.go` (`warmCodex` + `codexSign` + `codexBody`):
+/// 1) Direct official HTTPS `POST https://chatgpt.com/backend-api/codex/responses` with the
+///    account's cheapest live official model (`mini` / `luna` / `spark`), official instructions,
+///    matching Codex headers (`originator`, `User-Agent`, `version`, `session-id`, `thread-id`,
+///    `X-Codex-Routing-Hint`), and drains the SSE stream to completion (~1–2s, no subprocess).
+/// 2) Falls back to isolated official `codex exec` CLI if direct HTTPS hits a 403/client gate
+///    and the official CLI binary is installed locally.
+pub async fn send_codex_warmup_ping(
+    blob: &CodexCredentialBlob,
+    official_models: &[ModelCatalogEntry],
+    official_cache_path: Option<&Path>,
+) -> AppResult<()> {
+    let ctx = resolve_warmup_catalog_context(blob, official_models, official_cache_path).await;
+    let http_models: Vec<String> = if ctx.candidates.is_empty() {
+        vec!["gpt-6-luna".to_owned(), "gpt-6.3-astra".to_owned()]
+    } else {
+        ctx.candidates.iter().take(2).cloned().collect()
+    };
+
+    let mut last_err: Option<AppError> = None;
+    let mut should_try_cli_fallback = false;
+
+    for model in &http_models {
+        let instructions = ctx
+            .instructions_by_slug
+            .get(&model.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or(FALLBACK_CODEX_INSTRUCTIONS);
+        match send_codex_warmup_http(blob, model, instructions).await {
+            Ok(()) => return Ok(()),
+            Err((status_code, err)) => {
+                let err_text = err.to_string();
+                let retryable_model = is_model_rejection(&err_text);
+                if status_code == Some(403) || status_code == Some(400) {
+                    should_try_cli_fallback = true;
+                }
+                last_err = Some(err);
+                if !retryable_model {
+                    break;
+                }
+            }
+        }
+    }
+
+    if should_try_cli_fallback {
+        if let Some(codex_bin) = resolve_official_codex_cli() {
+            let preferred_model = ctx.candidates.first().map(String::as_str);
+            if run_codex_cli_warmup(&codex_bin, blob, preferred_model)
+                .await
+                .is_ok()
+                || (preferred_model.is_some()
+                    && run_codex_cli_warmup(&codex_bin, blob, None).await.is_ok())
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| AppError::InvalidInput("预热请求失败".to_owned())))
+}
+
+fn is_model_rejection(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("model")
+        && (lower.contains("not supported")
+            || lower.contains("does not exist")
+            || lower.contains("not found")
+            || lower.contains("unknown")
+            || lower.contains("unavailable"))
+}
+
+async fn run_codex_cli_warmup(
+    codex_bin: &Path,
+    blob: &CodexCredentialBlob,
+    model: Option<&str>,
+) -> AppResult<()> {
+    let temp_root = tempfile::Builder::new()
+        .prefix("switchyard-warmup-")
+        .tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(temp_root.path(), std::fs::Permissions::from_mode(0o700));
+    }
+
+    let isolated_codex_home = temp_root.path().join("codex-home");
+    let isolated_work_dir = temp_root.path().join("work");
+    std::fs::create_dir_all(&isolated_codex_home)?;
+    std::fs::create_dir_all(&isolated_work_dir)?;
+    write_codex_auth_at(&isolated_codex_home, blob)?;
+
+    let mut cmd = {
+        #[cfg(target_os = "windows")]
+        {
+            let is_cmd_shim = codex_bin
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            let mut c = if is_cmd_shim {
+                let mut wrapper = Command::new("cmd.exe");
+                wrapper.arg("/C").arg(codex_bin);
+                wrapper
+            } else {
+                Command::new(codex_bin)
+            };
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new(codex_bin)
+        }
+    };
+
+    cmd.env("CODEX_HOME", &isolated_codex_home)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "approval_policy=\"never\"",
+            "--no-read-memories",
+            "--no-subagents",
+            "--web-search",
+            "disabled",
+            "--color",
+            "never",
+            "--json",
+            "-C",
+        ])
+        .arg(&isolated_work_dir);
+
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-m", m]);
+    }
+
+    cmd.args(["--effort", "low", WARMUP_PROMPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::InvalidInput(format!("启动官方 Codex CLI 预热失败: {e}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::InvalidInput("无法读取官方 Codex CLI 预热输出".to_owned()))?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+                if buf.len() > 2000 {
+                    break;
+                }
+            }
+        }
+        buf
+    });
+
+    let mut cli_error: Option<String> = None;
+    let mut saw_turn_complete = false;
+
+    let wait_res = tokio::time::timeout(WARMUP_CLI_TIMEOUT, async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+            if ev_type == "turn.completed" {
+                saw_turn_complete = true;
+            } else if ev_type == "error" || ev_type == "turn.failed" {
+                if let Some(msg) = ev
+                    .get("message")
+                    .or_else(|| ev.pointer("/error/message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cli_error = Some(msg.chars().take(180).collect());
+                }
+            }
+        }
+        child.wait().await
+    })
+    .await;
+
+    let status = match wait_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err(AppError::InvalidInput(format!("等待预热进程结束失败: {e}")));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(AppError::InvalidInput("官方 Codex CLI 预热超时（超过 45 秒）".to_owned()));
+        }
+    };
+
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if status.success() && cli_error.is_none() {
+        return Ok(());
+    }
+    if saw_turn_complete && cli_error.is_none() {
+        return Ok(());
+    }
+
+    let detail = cli_error
+        .or_else(|| {
+            stderr_text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().chars().take(180).collect())
+        })
+        .unwrap_or_else(|| format!("官方 Codex CLI 预热异常退出 (code {:?})", status.code()));
+    Err(AppError::InvalidInput(detail))
+}
+
+async fn send_codex_warmup_http(
+    blob: &CodexCredentialBlob,
+    model: &str,
+    instructions: &str,
+) -> Result<(), (Option<u16>, AppError)> {
+    let client = Client::builder()
+        .timeout(WARMUP_HTTP_TIMEOUT)
+        .build()
+        .map_err(|e| (None, AppError::InvalidInput(format!("创建预热 HTTP 客户端失败: {e}"))))?;
+
+    let session_id = Uuid::new_v4().to_string();
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -262,37 +738,60 @@ pub async fn send_codex_warmup_ping(blob: &CodexCredentialBlob) -> AppResult<()>
     if let Ok(ua) = HeaderValue::from_str(&codex_user_agent()) {
         headers.insert(USER_AGENT, ua);
     }
+    if let Ok(ver) = HeaderValue::from_str(codex_client_version()) {
+        headers.insert("version", ver);
+    }
+    if let Ok(sid) = HeaderValue::from_str(&session_id) {
+        headers.insert("session-id", sid.clone());
+        headers.insert("thread-id", sid);
+    }
+    if let Ok(hint) = HeaderValue::from_str(&format!("model={model}")) {
+        headers.insert("x-codex-routing-hint", hint);
+    }
     let bearer = HeaderValue::from_str(&format!("Bearer {}", blob.access_token))
-        .map_err(|_| AppError::InvalidInput("Authorization 头无效".to_owned()))?;
+        .map_err(|_| (None, AppError::InvalidInput("Authorization 头无效".to_owned())))?;
     headers.insert(AUTHORIZATION, bearer);
     if let Some(ref acct_id) = blob.account_id {
-        if let Ok(v) = HeaderValue::from_str(acct_id.trim()) {
-            headers.insert("ChatGPT-Account-Id", v);
+        let trimmed = acct_id.trim();
+        if !trimmed.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(trimmed) {
+                headers.insert("chatgpt-account-id", v);
+            }
         }
     }
 
-    let payload = serde_json::json!({
-        "model": "gpt-5.2-codex-mini",
-        "instructions": "Reply with OK.",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-        "store": false,
-        "stream": true,
-        "max_output_tokens": 1
-    });
+    let payload = build_warmup_http_payload(model, instructions, &session_id);
 
-    let resp = client
+    let mut resp = client
         .post(WARMUP_ENDPOINT)
         .headers(headers)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| AppError::InvalidInput(format!("预热请求失败: {e}")))?;
+        .map_err(|e| (None, AppError::InvalidInput(format!("预热请求失败: {e}"))))?;
 
-    if !resp.status().is_success() {
-        return Err(AppError::InvalidInput(format!(
-            "预热请求返回 HTTP {}",
-            resp.status().as_u16()
-        )));
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let detail = extract_upstream_error_message(&body);
+        return Err((
+            Some(code),
+            AppError::InvalidInput(match detail {
+                Some(msg) => format!("预热请求返回 HTTP {code}: {msg}"),
+                None => format!("预热请求返回 HTTP {code}"),
+            }),
+        ));
+    }
+
+    // Drain the SSE stream to completion (capped at 1 MiB, matching Magpie's `warmCodex`)
+    // so the backend finishes the turn and reliably starts the 5h window timer.
+    let mut drained = 0usize;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        drained = drained.saturating_add(chunk.len());
+        if drained >= WARMUP_MAX_DRAIN_BYTES {
+            break;
+        }
     }
     Ok(())
 }
@@ -384,5 +883,72 @@ mod tests {
         let r5 = DateTime::parse_from_rfc3339(&compute_next_idle_retry(5, now)).unwrap();
         assert_eq!(r0.signed_duration_since(now).num_seconds(), 15 * 60);
         assert_eq!(r5.signed_duration_since(now).num_seconds(), 4 * 3600);
+    }
+
+    #[test]
+    fn pick_warmup_model_candidates_should_prefer_lightweight_visible_official_models() {
+        let mk = |slug: &str, visible: bool, order: i64, source: &str| ModelCatalogEntry {
+            id: slug.to_owned(),
+            source_type: source.to_owned(),
+            source_id: source.to_owned(),
+            source_name: source.to_owned(),
+            model_id: slug.to_owned(),
+            display_name: slug.to_owned(),
+            context_window: None,
+            visible,
+            is_default: false,
+            sort_order: order,
+            favorite: false,
+            group_name: None,
+            available: true,
+        };
+        let models = vec![
+            mk("gpt-6.3-astra", true, 1, "official"),
+            mk("gpt-6.2-sol", true, 3, "official"),
+            mk("gpt-6-luna", true, 9, "official"),
+            mk("gpt-5.6-luna", true, 12, "official"),
+            mk("gpt-5.6-sol", false, 10, "official"),
+            mk("deepseek-mini", true, 0, "provider"),
+        ];
+        let picked = pick_warmup_model_candidates(&models);
+        assert_eq!(
+            picked,
+            vec!["gpt-6-luna", "gpt-5.6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]
+        );
+    }
+
+    #[test]
+    fn build_warmup_http_payload_should_match_magpie_codex_body_schema() {
+        let payload = build_warmup_http_payload("gpt-6-luna", "Official Codex prompt", "sess-1");
+        assert_eq!(payload["model"], "gpt-6-luna");
+        assert_eq!(payload["instructions"], "Official Codex prompt");
+        assert!(payload.get("max_output_tokens").is_none());
+        assert_eq!(payload["input"][0]["type"], "message");
+        assert_eq!(payload["input"][0]["content"][0]["text"], "hi");
+        assert_eq!(payload["reasoning"]["effort"], "low");
+        assert_eq!(payload["tool_choice"], "auto");
+        assert_eq!(payload["parallel_tool_calls"], true);
+        assert_eq!(payload["text"]["verbosity"], "medium");
+        assert_eq!(payload["prompt_cache_key"], "sess-1");
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["store"], false);
+    }
+
+    #[test]
+    fn is_window_idle_should_distinguish_floating_unstarted_window_from_active_ticking_window() {
+        let now = Utc::now();
+        // No reset timestamp + 100% remaining -> idle
+        assert!(is_window_idle(Some(100), None, now));
+        // Floating full 5h reset (4h58m away) + 100% remaining -> still idle
+        let floating = (now + chrono::Duration::minutes(298)).to_rfc3339();
+        assert!(is_window_idle(Some(100), Some(&floating), now));
+        // Actively ticking 5h window (4h20m left) even when 0%-rounded -> NOT idle
+        let ticking = (now + chrono::Duration::minutes(260)).to_rfc3339();
+        assert!(!is_window_idle(Some(100), Some(&ticking), now));
+        // Expired reset timestamp -> idle again
+        let expired = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        assert!(is_window_idle(Some(100), Some(&expired), now));
+        // Any usage (< 100% remaining) -> NOT idle
+        assert!(!is_window_idle(Some(99), Some(&floating), now));
     }
 }

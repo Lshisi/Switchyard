@@ -75,7 +75,7 @@ pub async fn run_codex_warmup_now(
     state: State<'_, AppState>,
     account_id: Option<String>,
 ) -> AppResult<Vec<WarmupRunOutcome>> {
-    let (settings, candidates) = {
+    let (settings, candidates, official_models, cache_path) = {
         let guard = lock_state(&state)?;
         let settings = guard.db.get_settings()?;
         let (accounts, _, _) = decorate_accounts_with_agy(
@@ -86,7 +86,15 @@ pub async fn run_codex_warmup_now(
             .into_iter()
             .filter(|a| a.platform == PlatformKind::Codex)
             .collect();
-        (settings, codex)
+        let official_models = guard
+            .db
+            .list_models()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.source_type == "official")
+            .collect::<Vec<_>>();
+        let cache_path = guard.app_data_dir.join("codex-official-models.cache.json");
+        (settings, codex, official_models, cache_path)
     };
 
     let now = Utc::now();
@@ -151,7 +159,7 @@ pub async fn run_codex_warmup_now(
         executed_count += 1;
         let run_result: AppResult<()> = async {
             let blob = ensure_fresh_codex_credential(&state, &acc.id, false).await?;
-            send_codex_warmup_ping(&blob).await
+            send_codex_warmup_ping(&blob, &official_models, Some(&cache_path)).await
         }
         .await;
 
@@ -163,19 +171,54 @@ pub async fn run_codex_warmup_now(
 
         match run_result {
             Ok(()) => {
-                next_state.warmed_at = Some(now.to_rfc3339());
-                next_state.last_resets_at = acc
+                let prev_reset_at = acc
                     .quota
                     .as_ref()
                     .and_then(|q| q.hourly_reset_at.clone());
+                let _ = refresh_single_codex_quota(&state, &acc.id).await;
+
+                let (fresh_rem, fresh_reset_at) = {
+                    let guard = lock_state(&state)?;
+                    let refreshed = guard
+                        .db
+                        .list_accounts()
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|a| a.id == acc.id));
+                    (
+                        refreshed
+                            .as_ref()
+                            .and_then(|a| a.quota.as_ref())
+                            .and_then(|q| q.hourly_remaining_percent),
+                        refreshed
+                            .as_ref()
+                            .and_then(|a| a.quota.as_ref())
+                            .and_then(|q| q.hourly_reset_at.clone())
+                            .or(prev_reset_at.clone()),
+                    )
+                };
+
+                let window_activated = fresh_rem.is_some_and(|r| r < 100)
+                    || fresh_reset_at.as_deref().is_some_and(|iso| {
+                        chrono::DateTime::parse_from_rfc3339(iso)
+                            .is_ok_and(|dt| dt.with_timezone(&Utc) > now)
+                            && fresh_reset_at != prev_reset_at
+                    });
+
+                next_state.warmed_at = Some(now.to_rfc3339());
+                next_state.last_resets_at = fresh_reset_at;
                 if let Some(dk) = decision.daily_key {
                     next_state.last_daily_key = Some(dk);
                 }
                 next_state.pending = false;
                 next_state.failed_count = 0;
-                next_state.idle_retries += 1;
-                next_state.next_retry_at =
-                    Some(compute_next_idle_retry(next_state.idle_retries, now));
+                if window_activated {
+                    next_state.idle_retries = 0;
+                    next_state.next_retry_at = None;
+                } else {
+                    next_state.idle_retries += 1;
+                    next_state.next_retry_at =
+                        Some(compute_next_idle_retry(next_state.idle_retries, now));
+                }
 
                 {
                     let guard = lock_state(&state)?;
@@ -188,7 +231,6 @@ pub async fn run_codex_warmup_now(
                         None,
                     );
                 }
-                let _ = refresh_single_codex_quota(&state, &acc.id).await;
 
                 outcomes.push(WarmupRunOutcome {
                     account_id: acc.id.clone(),
@@ -200,7 +242,12 @@ pub async fn run_codex_warmup_now(
                 });
             }
             Err(err) => {
-                let err_str = err.to_string();
+                let err_str = err
+                    .to_string()
+                    .trim_start_matches("参数无效:")
+                    .trim_start_matches("未找到:")
+                    .trim()
+                    .to_owned();
                 next_state.pending = true;
                 next_state.failed_count += 1;
                 next_state.next_retry_at =
