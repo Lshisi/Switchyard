@@ -280,6 +280,7 @@ async fn handle_gateway_request(
 ) -> Response<BoxBody<Bytes, Infallible>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(ToOwned::to_owned);
     let req_headers = req.headers().clone();
 
     let snapshot = match table_lock.read() {
@@ -328,11 +329,7 @@ async fn handle_gateway_request(
         );
     }
 
-    let suffix = if path.ends_with("/responses") {
-        "responses"
-    } else if path.ends_with("/chat/completions") {
-        "chat/completions"
-    } else {
+    let Some(suffix) = resolve_gateway_post_suffix(&path) else {
         return json_error_response(
             StatusCode::NOT_FOUND,
             &format!("Unsupported local gateway path: {path}"),
@@ -374,9 +371,7 @@ async fn handle_gateway_request(
         );
     };
 
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("model".to_owned(), Value::String(upstream_model));
-    }
+    rewrite_upstream_payload(&mut payload, &requested_model, &upstream_model);
     let forward_bytes = match serde_json::to_vec(&payload) {
         Ok(b) => b,
         Err(e) => {
@@ -388,57 +383,22 @@ async fn handle_gateway_request(
     };
 
     let base = route.base_url.trim().trim_end_matches('/');
-    let mut endpoints = vec![format!("{base}/{suffix}")];
+    let qs = query
+        .as_deref()
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let mut endpoints = vec![format!("{base}/{suffix}{qs}")];
     if !base.ends_with("/v1") {
-        endpoints.push(format!("{base}/v1/{suffix}"));
+        endpoints.push(format!("{base}/v1/{suffix}{qs}"));
     }
 
-    let mut upstream_headers = reqwest::header::HeaderMap::new();
-    upstream_headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
+    let upstream_headers = build_upstream_headers(
+        &req_headers,
+        route.api_key.as_deref(),
+        &requested_model,
+        &upstream_model,
     );
-    if let Some(ref key) = route.api_key {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {trimmed}")) {
-                upstream_headers.insert(reqwest::header::AUTHORIZATION, val);
-            }
-        }
-    }
-    // Forward Codex Desktop's genuine client headers (User-Agent, Accept, originator, OpenAI-Beta)
-    if let Some(ua) = req_headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Ok(v) = reqwest::header::HeaderValue::from_str(ua) {
-            upstream_headers.insert(reqwest::header::USER_AGENT, v);
-        }
-    } else if let Ok(v) = reqwest::header::HeaderValue::from_str(&codex_user_agent()) {
-        upstream_headers.insert(reqwest::header::USER_AGENT, v);
-    }
-    if let Some(orig) = req_headers
-        .get("originator")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Ok(v) = reqwest::header::HeaderValue::from_str(orig) {
-            upstream_headers.insert("originator", v);
-        }
-    } else {
-        upstream_headers.insert("originator", reqwest::header::HeaderValue::from_static(CODEX_ORIGINATOR));
-    }
-    for pass_hdr in ["accept", "openai-beta"] {
-        if let Some(val) = req_headers.get(pass_hdr).and_then(|v| v.to_str().ok()) {
-            if let (Ok(name), Ok(hv)) = (
-                reqwest::header::HeaderName::from_bytes(pass_hdr.as_bytes()),
-                reqwest::header::HeaderValue::from_str(val),
-            ) {
-                upstream_headers.insert(name, hv);
-            }
-        }
-    }
 
     let mut upstream_resp = None;
     let mut last_err = String::new();
@@ -468,17 +428,7 @@ async fn handle_gateway_request(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut builder = Response::builder().status(status);
-    for hdr_name in ["content-type", "cache-control", "x-request-id"] {
-        if let Some(val) = resp.headers().get(hdr_name).and_then(|v| v.to_str().ok()) {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(hdr_name.as_bytes()),
-                HeaderValue::from_str(val),
-            ) {
-                builder = builder.header(hn, hv);
-            }
-        }
-    }
+    let builder = copy_response_headers(resp.headers(), Response::builder().status(status));
 
     // Stream upstream SSE / JSON chunks straight back to Codex with zero buffering lag.
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
@@ -505,6 +455,216 @@ async fn handle_gateway_request(
     builder
         .body(boxed_body)
         .unwrap_or_else(|_| json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构造失败"))
+}
+
+fn resolve_gateway_post_suffix(path: &str) -> Option<&'static str> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.ends_with("/responses/compact") {
+        Some("responses/compact")
+    } else if trimmed.ends_with("/responses/input_tokens") {
+        Some("responses/input_tokens")
+    } else if trimmed.ends_with("/responses") {
+        Some("responses")
+    } else if trimmed.ends_with("/chat/completions") {
+        Some("chat/completions")
+    } else {
+        None
+    }
+}
+
+fn rewrite_turn_metadata_json(
+    raw: &str,
+    requested_model: &str,
+    upstream_model: &str,
+) -> Option<String> {
+    if requested_model.is_empty() || requested_model == upstream_model {
+        return None;
+    }
+    let mut val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object_mut()?;
+    let cur_model = obj.get("model").and_then(Value::as_str)?;
+    if !cur_model.eq_ignore_ascii_case(requested_model) {
+        return None;
+    }
+    obj.insert("model".to_owned(), Value::String(upstream_model.to_owned()));
+    serde_json::to_string(&val).ok()
+}
+
+fn rewrite_upstream_payload(payload: &mut Value, requested_model: &str, upstream_model: &str) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    obj.insert("model".to_owned(), Value::String(upstream_model.to_owned()));
+    if let Some(meta_obj) = obj
+        .get_mut("client_metadata")
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(raw_meta) = meta_obj
+            .get("x-codex-turn-metadata")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+        {
+            if let Some(rewritten) =
+                rewrite_turn_metadata_json(&raw_meta, requested_model, upstream_model)
+            {
+                meta_obj.insert(
+                    "x-codex-turn-metadata".to_owned(),
+                    Value::String(rewritten),
+                );
+            }
+        }
+    }
+}
+
+fn is_standard_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn collect_connection_tokens(headers: &HeaderMap) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for val in headers.get_all("connection") {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                let tok = part.trim().to_ascii_lowercase();
+                if !tok.is_empty() {
+                    tokens.push(tok);
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn collect_reqwest_connection_tokens(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for val in headers.get_all("connection") {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                let tok = part.trim().to_ascii_lowercase();
+                if !tok.is_empty() {
+                    tokens.push(tok);
+                }
+            }
+        }
+    }
+    tokens
+}
+
+/// Transparently forwards all genuine Codex client headers (`User-Agent`, `Originator`,
+/// `Session-Id` / `session_id`, `Thread-Id`, `X-Client-Request-Id`, `X-Codex-*`,
+/// `X-OpenAI-Internal-*`, `OpenAI-Beta`, `Accept`, `Accept-Encoding`, etc.) to the upstream
+/// relay while stripping hop-by-hop / local-proxy headers and swapping `Authorization`.
+fn build_upstream_headers(
+    req_headers: &HeaderMap,
+    api_key: Option<&str>,
+    requested_model: &str,
+    upstream_model: &str,
+) -> reqwest::header::HeaderMap {
+    let conn_tokens = collect_connection_tokens(req_headers);
+    let mut out = reqwest::header::HeaderMap::new();
+
+    for (name, val) in req_headers {
+        let lname = name.as_str();
+        if is_standard_hop_by_hop(lname)
+            || matches!(
+                lname,
+                "host"
+                    | "authorization"
+                    | "content-length"
+                    | "forwarded"
+                    | "x-forwarded-for"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
+            )
+            || conn_tokens.iter().any(|tok| tok == lname)
+        {
+            continue;
+        }
+
+        let Ok(req_name) = reqwest::header::HeaderName::from_bytes(lname.as_bytes()) else {
+            continue;
+        };
+
+        if lname == "x-codex-turn-metadata" {
+            if let Ok(raw) = val.to_str() {
+                if let Some(rewritten) =
+                    rewrite_turn_metadata_json(raw, requested_model, upstream_model)
+                {
+                    if let Ok(hv) = reqwest::header::HeaderValue::from_str(&rewritten) {
+                        out.append(req_name, hv);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Ok(req_val) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
+            out.append(req_name, req_val);
+        }
+    }
+
+    if !out.contains_key(reqwest::header::CONTENT_TYPE) {
+        out.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+    }
+    if !out.contains_key(reqwest::header::USER_AGENT) {
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&codex_user_agent()) {
+            out.insert(reqwest::header::USER_AGENT, v);
+        }
+    }
+    if !out.contains_key("originator") {
+        out.insert(
+            "originator",
+            reqwest::header::HeaderValue::from_static(CODEX_ORIGINATOR),
+        );
+    }
+
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+            out.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
+
+    out
+}
+
+/// Forwards upstream response headers (including `x-codex-turn-state`, `openai-model`,
+/// `content-encoding`, `x-ratelimit-*`, `retry-after`, etc.) while dropping hop-by-hop
+/// headers and `content-length` (since the gateway streams responses with chunked framing).
+fn copy_response_headers(
+    upstream_headers: &reqwest::header::HeaderMap,
+    mut builder: http::response::Builder,
+) -> http::response::Builder {
+    let conn_tokens = collect_reqwest_connection_tokens(upstream_headers);
+    for (name, val) in upstream_headers {
+        let lname = name.as_str();
+        if is_standard_hop_by_hop(lname)
+            || lname == "content-length"
+            || conn_tokens.iter().any(|tok| tok == lname)
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(lname.as_bytes()),
+            HeaderValue::from_bytes(val.as_bytes()),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    builder
 }
 
 /// Builds aggregated routed `ModelCatalogEntry` items across all enabled `responses` providers,
@@ -583,5 +743,128 @@ mod tests {
         let (r2, m2) = resolve_route_and_model(&table, "deepseek/deepseek-v4-pro").unwrap();
         assert_eq!(r2.name, "DeepSeek");
         assert_eq!(m2, "deepseek-v4-pro");
+    }
+
+    #[test]
+    fn upstream_headers_should_preserve_all_codex_client_headers_and_strip_hop_by_hop() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert("host", HeaderValue::from_static("127.0.0.1:3456"));
+        incoming.insert("authorization", HeaderValue::from_static("Bearer sy_gw_local"));
+        incoming.insert("content-length", HeaderValue::from_static("1234"));
+        incoming.insert("connection", HeaderValue::from_static("keep-alive, x-local-hop"));
+        incoming.insert("x-local-hop", HeaderValue::from_static("drop-me"));
+        incoming.insert("content-type", HeaderValue::from_static("application/json"));
+        incoming.insert("accept", HeaderValue::from_static("text/event-stream"));
+        incoming.insert("accept-encoding", HeaderValue::from_static("zstd,gzip"));
+        incoming.insert(
+            "user-agent",
+            HeaderValue::from_static("codex_desktop/0.180.0 (Mac OS 27.3.0; arm64)"),
+        );
+        incoming.insert("originator", HeaderValue::from_static("codex_desktop"));
+        incoming.insert("session-id", HeaderValue::from_static("sess-123"));
+        incoming.insert("thread-id", HeaderValue::from_static("thread-123"));
+        incoming.insert("x-client-request-id", HeaderValue::from_static("req-123"));
+        incoming.insert("x-codex-beta-features", HeaderValue::from_static("remote_compaction_v2"));
+        incoming.insert("x-codex-window-id", HeaderValue::from_static("sess-123:0"));
+        incoming.insert("x-codex-turn-state", HeaderValue::from_static("opaque-state"));
+        incoming.insert(
+            "x-codex-turn-metadata",
+            HeaderValue::from_static(r#"{"session_id":"sess-123","model":"sadai/gpt-6.3-astra"}"#),
+        );
+        incoming.insert(
+            "x-openai-internal-codex-responses-lite",
+            HeaderValue::from_static("true"),
+        );
+
+        let out = build_upstream_headers(
+            &incoming,
+            Some("sk-upstream-secret"),
+            "sadai/gpt-6.3-astra",
+            "gpt-6.3-astra",
+        );
+
+        assert_eq!(out.get("authorization").unwrap(), "Bearer sk-upstream-secret");
+        assert!(out.get("host").is_none());
+        assert!(out.get("content-length").is_none());
+        assert!(out.get("connection").is_none());
+        assert!(out.get("x-local-hop").is_none());
+
+        assert_eq!(out.get("originator").unwrap(), "codex_desktop");
+        assert_eq!(out.get("session-id").unwrap(), "sess-123");
+        assert_eq!(out.get("thread-id").unwrap(), "thread-123");
+        assert_eq!(out.get("x-client-request-id").unwrap(), "req-123");
+        assert_eq!(out.get("x-codex-beta-features").unwrap(), "remote_compaction_v2");
+        assert_eq!(out.get("x-codex-window-id").unwrap(), "sess-123:0");
+        assert_eq!(out.get("x-codex-turn-state").unwrap(), "opaque-state");
+        assert_eq!(out.get("x-openai-internal-codex-responses-lite").unwrap(), "true");
+        assert_eq!(out.get("accept-encoding").unwrap(), "zstd,gzip");
+
+        let meta: Value =
+            serde_json::from_str(out.get("x-codex-turn-metadata").unwrap().to_str().unwrap())
+                .unwrap();
+        assert_eq!(meta["model"], "gpt-6.3-astra");
+        assert_eq!(meta["session_id"], "sess-123");
+    }
+
+    #[test]
+    fn rewrite_upstream_payload_should_strip_prefix_in_model_and_client_metadata() {
+        let mut payload = serde_json::json!({
+            "model": "sadai/gpt-6.3-astra",
+            "client_metadata": {
+                "x-codex-turn-metadata": r#"{"turn_id":"t1","model":"sadai/gpt-6.3-astra"}"#,
+                "session_id": "s1"
+            }
+        });
+        rewrite_upstream_payload(&mut payload, "sadai/gpt-6.3-astra", "gpt-6.3-astra");
+        assert_eq!(payload["model"], "gpt-6.3-astra");
+        let inner: Value = serde_json::from_str(
+            payload["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inner["model"], "gpt-6.3-astra");
+        assert_eq!(inner["turn_id"], "t1");
+    }
+
+    #[test]
+    fn copy_response_headers_should_preserve_codex_state_and_drop_hop_by_hop() {
+        let mut upstream = reqwest::header::HeaderMap::new();
+        upstream.insert("content-type", reqwest::header::HeaderValue::from_static("text/event-stream"));
+        upstream.insert("content-encoding", reqwest::header::HeaderValue::from_static("zstd"));
+        upstream.insert("x-codex-turn-state", reqwest::header::HeaderValue::from_static("turn-token-1"));
+        upstream.insert("openai-model", reqwest::header::HeaderValue::from_static("gpt-6.3-astra"));
+        upstream.insert("content-length", reqwest::header::HeaderValue::from_static("999"));
+        upstream.insert("transfer-encoding", reqwest::header::HeaderValue::from_static("chunked"));
+        upstream.insert("connection", reqwest::header::HeaderValue::from_static("keep-alive"));
+
+        let resp = copy_response_headers(&upstream, Response::builder().status(StatusCode::OK))
+            .body(())
+            .unwrap();
+        assert_eq!(resp.headers().get("content-type").unwrap(), "text/event-stream");
+        assert_eq!(resp.headers().get("content-encoding").unwrap(), "zstd");
+        assert_eq!(resp.headers().get("x-codex-turn-state").unwrap(), "turn-token-1");
+        assert_eq!(resp.headers().get("openai-model").unwrap(), "gpt-6.3-astra");
+        assert!(resp.headers().get("content-length").is_none());
+        assert!(resp.headers().get("transfer-encoding").is_none());
+        assert!(resp.headers().get("connection").is_none());
+    }
+
+    #[test]
+    fn resolve_gateway_post_suffix_should_support_responses_subpaths() {
+        assert_eq!(resolve_gateway_post_suffix("/v1/responses"), Some("responses"));
+        assert_eq!(
+            resolve_gateway_post_suffix("/v1/responses/compact"),
+            Some("responses/compact")
+        );
+        assert_eq!(
+            resolve_gateway_post_suffix("/v1/responses/input_tokens"),
+            Some("responses/input_tokens")
+        );
+        assert_eq!(
+            resolve_gateway_post_suffix("/v1/chat/completions"),
+            Some("chat/completions")
+        );
+        assert_eq!(resolve_gateway_post_suffix("/v1/embeddings"), None);
     }
 }
