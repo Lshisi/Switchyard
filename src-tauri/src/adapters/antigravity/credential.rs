@@ -97,33 +97,6 @@ impl AntigravityRoute {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn delete_os_keyring_secret(user: &str) -> AppResult<()> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::ERROR_NOT_FOUND;
-    use windows::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
-
-    let target_name = format!("{KEYRING_SERVICE}:{user}");
-    let target_wide: Vec<u16> = OsStr::new(&target_name)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // SAFETY: `target_wide` is null-terminated UTF-16 valid for the duration of `CredDeleteW`.
-    unsafe {
-        match CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, Some(0)) {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
-            Err(err) => Err(AppError::Vault(format!(
-                "清理 Windows 凭据管理器中的旧 Antigravity 凭据失败: {err}"
-            ))),
-        }
-    }
-}
-
 pub fn default_gemini_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
