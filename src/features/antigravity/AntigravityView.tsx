@@ -134,6 +134,11 @@ export function AntigravityView({
       onRefreshLogs();
       onNotify(`已切至 ${maskEmail(acc.email, masked)} · ${res.reload.message}`);
     } catch (err) {
+      onRefreshLogs();
+      void api
+        .listAccounts()
+        .then(onAccountsChange)
+        .catch(() => {});
       onNotify(String(err));
     } finally {
       setSwitchingId(null);

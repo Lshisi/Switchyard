@@ -6,14 +6,18 @@ use chrono::Utc;
 use tauri::{AppHandle, State};
 
 use crate::adapters::antigravity::credential::{
-    default_gemini_dir, is_antigravity_turn_busy, parse_antigravity_blob, read_native_credential,
+    default_gemini_dir, has_antigravity_refresh_token, is_antigravity_token_expiring_soon,
+    is_antigravity_turn_busy, parse_antigravity_blob, read_native_credential,
     safe_switch_native_credential, AntigravityCredentialBlob, ANTIGRAVITY_VAULT_CREDENTIAL_KIND,
 };
 use crate::adapters::antigravity::process::{
     launch_antigravity_desktop, relaunch_antigravity_desktop_after_switch,
     restore_antigravity_after_failed_switch, stop_antigravity_desktop_for_switch,
 };
-use crate::adapters::antigravity::quota::fetch_antigravity_quota_via_cli;
+use crate::adapters::antigravity::quota::{
+    fetch_antigravity_quota_via_cli, fetch_antigravity_quota_via_cli_with_refresh,
+    is_antigravity_reauth_error,
+};
 use crate::adapters::codex::app_server::{relaunch_codex_desktop, reload_codex_app_server};
 use crate::adapters::codex::auth_store::{
     default_codex_home, extract_credential_blob, read_codex_auth_at, write_codex_auth_at,
@@ -37,6 +41,35 @@ use super::state::{
     decorate_accounts_with_agy, ensure_fresh_codex_credential, lock_state,
     refresh_single_codex_quota, AppState,
 };
+
+const ANTIGRAVITY_SWITCH_REFRESH_LEAD_SECS: i64 = 5 * 60;
+
+fn resolve_account_log_target(state: &AppState, account_id: &str) -> String {
+    lock_state(state)
+        .ok()
+        .and_then(|guard| guard.db.get_account_credential_meta(account_id).ok())
+        .map(|(acc, _)| acc.email)
+        .filter(|email| !email.trim().is_empty())
+        .unwrap_or_else(|| account_id.to_owned())
+}
+
+fn append_switch_failure_log(
+    state: &AppState,
+    target_summary: &str,
+    trigger_reason: &str,
+    result: &str,
+    error_message: &str,
+) {
+    if let Ok(guard) = lock_state(state) {
+        let _ = guard.db.append_log(
+            "switch",
+            target_summary,
+            trigger_reason,
+            result,
+            Some(error_message),
+        );
+    }
+}
 
 #[tauri::command]
 pub fn list_accounts(state: State<'_, AppState>) -> AppResult<Vec<AccountSummary>> {
@@ -241,10 +274,23 @@ pub async fn switch_codex_official_account(
     state: State<'_, AppState>,
     account_id: String,
 ) -> AppResult<SwitchAccountResult> {
-    let blob = ensure_fresh_codex_credential(&state, &account_id, false).await?;
+    let target_label = resolve_account_log_target(&state, &account_id);
+    let blob = match ensure_fresh_codex_credential(&state, &account_id, false).await {
+        Ok(blob) => blob,
+        Err(err) => {
+            append_switch_failure_log(
+                &state,
+                &target_label,
+                "switch_codex_official",
+                "error",
+                &err.to_string(),
+            );
+            return Err(err);
+        }
+    };
     let codex_home = default_codex_home();
 
-    let (migration, allow_win_reopen) = {
+    let write_res: AppResult<_> = (|| {
         let guard = lock_state(&state)?;
         let config_path = codex_home.join("config.toml");
         let had_switchyard_catalog = config_path
@@ -294,7 +340,21 @@ pub async fn switch_codex_official_account(
         }
         let migration =
             migrate_codex_threads_to_official(&codex_home, &guard.db).unwrap_or_default();
-        (migration, guard.db.get_settings()?.windows_auto_reopen_codex)
+        Ok((migration, guard.db.get_settings()?.windows_auto_reopen_codex))
+    })();
+
+    let (migration, allow_win_reopen) = match write_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            append_switch_failure_log(
+                &state,
+                &blob.email,
+                "switch_codex_official",
+                "error",
+                &err.to_string(),
+            );
+            return Err(err);
+        }
     };
 
     let reload = reload_codex_app_server(allow_win_reopen).await;
@@ -435,6 +495,9 @@ pub async fn refresh_antigravity_quota(
     state: State<'_, AppState>,
     account_id: String,
 ) -> AppResult<Vec<AccountSummary>> {
+    let flight_lock = state.refresh_gate.lock_for(&account_id);
+    let _flight_guard = flight_lock.lock().await;
+
     let (generation, cred_ref, mut blob, app_data_dir) = {
         let guard = lock_state(&state)?;
         let (account, cred_ref) = guard.db.get_account_credential_meta(&account_id)?;
@@ -483,16 +546,30 @@ pub async fn switch_antigravity_account(
     force_if_busy: Option<bool>,
 ) -> AppResult<SwitchAccountResult> {
     let gemini_dir = default_gemini_dir();
+    let target_label = resolve_account_log_target(&state, &account_id);
     if !force_if_busy.unwrap_or(false) && is_antigravity_turn_busy(&gemini_dir) {
-        return Err(AppError::InvalidInput(
+        let err = AppError::InvalidInput(
             "检测到 Antigravity 桌面端正在进行活跃对话，请等待当前回复结束后再切号".to_owned(),
-        ));
+        );
+        append_switch_failure_log(
+            &state,
+            &target_label,
+            "switch_antigravity_desktop",
+            "blocked",
+            &err.to_string(),
+        );
+        return Err(err);
     }
 
+    // Serialize per-account refreshes so an in-flight background quota fetch finishes first
+    // and we immediately observe any renewed token already sealed into LocalVault.
+    let flight_lock = state.refresh_gate.lock_for(&account_id);
+    let _flight_guard = flight_lock.lock().await;
+
     // 1. Validate & unseal target credential BEFORE stopping the desktop app
-    let (blob, app_data_dir) = {
+    let load_res: AppResult<_> = (|| {
         let guard = lock_state(&state)?;
-        let (_, cred_ref) = guard.db.get_account_credential_meta(&account_id)?;
+        let (account, cred_ref) = guard.db.get_account_credential_meta(&account_id)?;
         let cred_ref = cred_ref.ok_or_else(|| {
             AppError::InvalidInput("该账号尚未绑定 Antigravity 登录凭据，请先通过官方登录或导入本机".to_owned())
         })?;
@@ -500,8 +577,91 @@ pub async fn switch_antigravity_account(
             .vault
             .unseal::<AntigravityCredentialBlob>(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND)?
             .ok_or_else(|| AppError::InvalidInput("密库中未找到 Antigravity 凭据".to_owned()))?;
-        (blob, guard.app_data_dir.clone())
+        Ok((account.token_generation, cred_ref, blob, guard.app_data_dir.clone()))
+    })();
+
+    let (generation, cred_ref, mut blob, app_data_dir) = match load_res {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            append_switch_failure_log(
+                &state,
+                &target_label,
+                "switch_antigravity_desktop",
+                "error",
+                &err.to_string(),
+            );
+            return Err(err);
+        }
     };
+
+    // 1.5 Proactively refresh expired/expiring access tokens via official isolated `agy`
+    //     BEFORE stopping Antigravity Desktop so `language_server` never stalls on startup
+    //     trying to refresh a stale token under network jitter.
+    let mut switch_note: Option<String> = None;
+    if has_antigravity_refresh_token(&blob)
+        && is_antigravity_token_expiring_soon(&blob, ANTIGRAVITY_SWITCH_REFRESH_LEAD_SECS)
+    {
+        match fetch_antigravity_quota_via_cli_with_refresh(&app_data_dir, &mut blob, true).await {
+            Ok(outcome) => {
+                let persist_res: AppResult<()> = (|| {
+                    let guard = lock_state(&state)?;
+                    if !guard.db.bump_token_generation_if_current(
+                        &account_id,
+                        generation,
+                        outcome.subscription_tier.as_deref(),
+                    )? {
+                        return Err(AppError::InvalidInput(
+                            "登录状态已变化，已中止切号".to_owned(),
+                        ));
+                    }
+                    if outcome.token_refreshed {
+                        guard
+                            .vault
+                            .seal(&cred_ref, ANTIGRAVITY_VAULT_CREDENTIAL_KIND, &blob)?;
+                    }
+                    let _ = guard
+                        .db
+                        .save_grouped_quota_snapshots(&account_id, &outcome.groups);
+                    Ok(())
+                })();
+                if let Err(err) = persist_res {
+                    append_switch_failure_log(
+                        &state,
+                        &blob.email,
+                        "switch_antigravity_desktop",
+                        "error",
+                        &err.to_string(),
+                    );
+                    return Err(err);
+                }
+                if outcome.token_refreshed {
+                    switch_note = Some("切号前已自动刷新过期令牌".to_owned());
+                }
+            }
+            Err(refresh_err) => {
+                if is_antigravity_reauth_error(&refresh_err) {
+                    if let Ok(guard) = lock_state(&state) {
+                        let _ = guard.db.mark_account_reauth_if_current(
+                            &account_id,
+                            generation,
+                            &refresh_err.to_string(),
+                        );
+                    }
+                    append_switch_failure_log(
+                        &state,
+                        &blob.email,
+                        "switch_antigravity_desktop",
+                        "error",
+                        &refresh_err.to_string(),
+                    );
+                    return Err(refresh_err);
+                }
+                // Non-auth refresh errors (e.g. `agy` CLI not installed or momentary timeout)
+                // degrade gracefully to the cached credential while recording diagnostics.
+                switch_note = Some(format!("切号前刷新未完成，已使用缓存凭据继续: {refresh_err}"));
+            }
+        }
+    }
 
     // 2. Gracefully stop Antigravity Desktop first so its language_server cannot overwrite
     //    the newly swapped credential during shutdown.
@@ -513,6 +673,13 @@ pub async fn switch_antigravity_account(
         Ok(bk) => bk,
         Err(err) => {
             restore_antigravity_after_failed_switch(&stopped);
+            append_switch_failure_log(
+                &state,
+                &blob.email,
+                "switch_antigravity_desktop",
+                "error",
+                &err.to_string(),
+            );
             return Err(err);
         }
     };
@@ -532,7 +699,7 @@ pub async fn switch_antigravity_account(
             &blob.email,
             "switch_antigravity_desktop",
             &reload.status,
-            None,
+            switch_note.as_deref(),
         );
 
         let (accounts, _, _) = decorate_accounts_with_agy(

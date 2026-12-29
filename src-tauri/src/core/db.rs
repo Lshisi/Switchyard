@@ -2017,7 +2017,7 @@ mod tests {
         let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
         let vault = crate::core::vault::LocalVault::open(dir.path(), false).unwrap();
         for platform in [PlatformKind::Codex, PlatformKind::AntigravityDesktop] {
-            let (acc, key) = db.upsert_oauth_account(platform.clone(), "dev@example.com", None).unwrap();
+            let (acc, key) = db.upsert_oauth_account(platform, "dev@example.com", None).unwrap();
             let (_, note) = db.get_account_note_meta(&acc.id).unwrap();
             db.update_account_note_summary(&acc.id, Some("保留"), &note, true, true, true).unwrap();
             vault.seal(&note, "notes", &"fixture").unwrap();

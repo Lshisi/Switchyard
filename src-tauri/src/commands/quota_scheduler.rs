@@ -149,6 +149,9 @@ pub(crate) async fn refresh_single_antigravity_quota_inner(
     state: &AppState,
     account_id: &str,
 ) -> bool {
+    let flight_lock = state.refresh_gate.lock_for(account_id);
+    let _flight_guard = flight_lock.lock().await;
+
     let meta = {
         let Ok(guard) = state.core.lock() else {
             return false;

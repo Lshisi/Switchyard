@@ -9,6 +9,12 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, Updat
 use crate::error::{AppError, AppResult};
 use crate::models::CodexReloadResult;
 
+/// Antigravity Electron waits up to 5s for its `language_server` child to exit before
+/// force-killing it, so Switchyard waits slightly longer to avoid preempting Electron's
+/// own clean shutdown (and leaving dirty `SingletonLock` / session state behind).
+const DESKTOP_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(6500);
+const DESKTOP_FORCE_STOP_TIMEOUT: Duration = Duration::from_millis(2000);
+
 /// Snapshot of a macOS standalone Antigravity App Hub (`agy --hub --app_data_dir antigravity`)
 /// stopped before credential swap so it restarts cleanly with the new account.
 #[cfg(target_os = "macos")]
@@ -294,8 +300,8 @@ pub async fn stop_antigravity_desktop_for_switch() -> StoppedAntigravityState {
         }
     }
 
-    // 2. Wait up to 4.5s for graceful exit
-    let deadline = Instant::now() + Duration::from_millis(4500);
+    // 2. Wait up to 6.5s for graceful exit (exceeding Antigravity Electron's 5s LS timeout)
+    let deadline = Instant::now() + DESKTOP_GRACEFUL_STOP_TIMEOUT;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let (rem_roots, rem_ls) = scan_desktop_processes();
@@ -338,7 +344,7 @@ pub async fn stop_antigravity_desktop_for_switch() -> StoppedAntigravityState {
                 let _ = p.kill();
             }
         }
-        let kill_deadline = Instant::now() + Duration::from_millis(1500);
+        let kill_deadline = Instant::now() + DESKTOP_FORCE_STOP_TIMEOUT;
         while Instant::now() < kill_deadline {
             tokio::time::sleep(Duration::from_millis(120)).await;
             let (r, l) = scan_desktop_processes();
@@ -566,5 +572,11 @@ mod tests {
         let res = relaunch_antigravity_desktop_after_switch(&stopped);
         assert_eq!(res.status, "app_not_running");
         assert!(!res.needs_manual_restart);
+    }
+
+    #[test]
+    fn graceful_stop_timeout_should_exceed_antigravity_five_second_ls_timeout() {
+        assert!(DESKTOP_GRACEFUL_STOP_TIMEOUT > Duration::from_secs(5));
+        assert!(DESKTOP_FORCE_STOP_TIMEOUT >= Duration::from_millis(1500));
     }
 }

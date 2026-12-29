@@ -7,7 +7,7 @@ use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE, URL_SAFE_NO_PAD},
     Engine,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -94,6 +94,33 @@ impl AntigravityRoute {
         } else {
             FALLBACK_LEGACY_FILE
         })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn delete_os_keyring_secret(user: &str) -> AppResult<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+
+    let target_name = format!("{KEYRING_SERVICE}:{user}");
+    let target_wide: Vec<u16> = OsStr::new(&target_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `target_wide` is null-terminated UTF-16 valid for the duration of `CredDeleteW`.
+    unsafe {
+        match CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, Some(0)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            Err(err) => Err(AppError::Vault(format!(
+                "清理 Windows 凭据管理器中的旧 Antigravity 凭据失败: {err}"
+            ))),
+        }
     }
 }
 
@@ -249,6 +276,55 @@ pub fn parse_antigravity_blob(
         unified: inferred_unified,
         saved_at: Utc::now().to_rfc3339(),
     })
+}
+
+/// Returns `true` when the credential blob carries a non-empty OAuth refresh token.
+pub fn has_antigravity_refresh_token(blob: &AntigravityCredentialBlob) -> bool {
+    blob.refresh_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Checks whether the Antigravity OAuth `access_token` is missing, has an unparseable
+/// expiry, or expires within `lead_seconds` of `now`.
+pub fn is_antigravity_token_expiring_soon_at(
+    blob: &AntigravityCredentialBlob,
+    lead_seconds: i64,
+    now: DateTime<Utc>,
+) -> bool {
+    let has_access = blob
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_access {
+        return true;
+    }
+
+    let expiry = serde_json::from_str::<Value>(&blob.raw_payload_json)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/token/expiry")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+        });
+
+    match expiry {
+        Some(exp) => exp <= now + chrono::Duration::seconds(lead_seconds),
+        None => true,
+    }
+}
+
+/// Convenience wrapper checking token expiry against `Utc::now()`.
+pub fn is_antigravity_token_expiring_soon(
+    blob: &AntigravityCredentialBlob,
+    lead_seconds: i64,
+) -> bool {
+    is_antigravity_token_expiring_soon_at(blob, lead_seconds, Utc::now())
 }
 
 /// Detects whether Antigravity Desktop appears to be actively writing a conversation turn.
@@ -582,13 +658,22 @@ pub fn sync_desktop_app_storage_username(profile_dir: &Path, email: &str) -> App
     write_config_atomic(&storage_path, updated.as_bytes())
 }
 
+fn remove_regular_file_if_exists(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Safe native credential swap for Antigravity Desktop (macOS & Windows):
 /// 1) Resolve current route & target route (unified vs legacy strictly follows target blob);
 /// 2) Snapshot previous native credential to 0600 private backup;
 /// 3) Sync unified session marker, optional initialized CLI profile, and remove stale `credential-user-scope`;
 /// 4) Write target credential to the native store (`gemini:antigravity-unified` / `gemini:antigravity` or file);
 /// 5) Read back & verify email/refresh_token match target, rolling back all mutations on failure;
-/// 6) Sync fallback mirror (if present) and desktop `app_storage.json` last login username.
+/// 6) Sync fallback mirror (if present), clean up stale opposite slot (unified <-> legacy),
+///    and update desktop `app_storage.json` last login username.
 pub fn safe_switch_native_credential(
     app_data_dir: &Path,
     gemini_dir: &Path,
@@ -606,11 +691,12 @@ pub fn safe_switch_native_credential(
         |route| read_native_route(gemini_dir, route),
         |route, json| write_native_route(gemini_dir, route, json),
         |route, raw| restore_raw_native_route(gemini_dir, route, raw),
+        |route| delete_native_route(gemini_dir, route),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn safe_switch_native_credential_with_ops<FR, FW, FRB>(
+fn safe_switch_native_credential_with_ops<FR, FW, FRB, FD>(
     app_data_dir: &Path,
     gemini_dir: &Path,
     desktop_profile_dir: Option<&Path>,
@@ -621,11 +707,13 @@ fn safe_switch_native_credential_with_ops<FR, FW, FRB>(
     read_route: FR,
     write_route: FW,
     restore_route: FRB,
+    delete_route: FD,
 ) -> AppResult<Option<ConfigBackupRecord>>
 where
     FR: Fn(AntigravityRoute) -> AppResult<Option<String>>,
     FW: Fn(AntigravityRoute, &str) -> AppResult<()>,
     FRB: Fn(AntigravityRoute, &str) -> AppResult<()>,
+    FD: Fn(AntigravityRoute) -> AppResult<()>,
 {
     let current_route = resolve_route_at(gemini_dir, forced_file_storage, now);
     let target_route = AntigravityRoute {
@@ -785,7 +873,25 @@ where
         }
     }
 
-    // 7. Best-effort update of `app_storage.json` onboarding username
+    // 7. Best-effort cleanup of the inactive opposite slot (unified <-> legacy) ONLY AFTER
+    //    target write & read-back verification succeeded, so two accounts never coexist across
+    //    `gemini:antigravity` and `gemini:antigravity-unified` or CLI token files.
+    let stale_opposite_route = AntigravityRoute {
+        unified: !target_route.unified,
+        file_only: target_route.file_only,
+    };
+    let _ = delete_route(stale_opposite_route);
+    remove_regular_file_if_exists(&stale_opposite_route.fallback_file(gemini_dir));
+    if cli_dir.is_dir() {
+        let stale_cli_token = cli_dir.join(if target.unified {
+            CLI_TOKEN_FILE
+        } else {
+            CLI_UNIFIED_TOKEN_FILE
+        });
+        remove_regular_file_if_exists(&stale_cli_token);
+    }
+
+    // 8. Best-effort update of `app_storage.json` onboarding username
     if let Some(profile_dir) = desktop_profile_dir {
         let _ = sync_desktop_app_storage_username(profile_dir, &target.email);
     }
@@ -815,17 +921,26 @@ pub fn restore_keyring_backup(record: &ConfigBackupRecord) -> AppResult<()> {
     #[cfg(target_os = "macos")]
     {
         if raw.trim().starts_with(GO_KEYRING_B64_PREFIX) {
-            write_os_keyring_secret(user, raw.trim())
+            write_os_keyring_secret(user, raw.trim())?;
         } else {
             let encoded = encode_for_macos_keyring(raw.trim());
-            write_os_keyring_secret(user, &encoded)
+            write_os_keyring_secret(user, &encoded)?;
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let normalized = normalize_native_secret(&raw)?;
-        write_os_keyring_secret(user, &normalized)
+        write_os_keyring_secret(user, &normalized)?;
     }
+
+    // Keep unified session marker aligned with the restored keyring slot.
+    let marker_path = default_gemini_dir().join(UNIFIED_MARKER);
+    if user == UNIFIED_USER {
+        let _ = write_private_atomic(&marker_path, b"");
+    } else {
+        remove_regular_file_if_exists(&marker_path);
+    }
+    Ok(())
 }
 
 fn read_native_route(gemini_dir: &Path, route: AntigravityRoute) -> AppResult<Option<String>> {
@@ -871,10 +986,18 @@ fn restore_raw_native_route(
             return write_os_keyring_secret(route.keyring_user(), trimmed);
         }
         let encoded = encode_for_macos_keyring(trimmed);
-        return write_os_keyring_secret(route.keyring_user(), &encoded);
+        write_os_keyring_secret(route.keyring_user(), &encoded)
     }
     #[cfg(not(target_os = "macos"))]
     write_os_keyring_secret(route.keyring_user(), raw_secret)
+}
+
+fn delete_native_route(gemini_dir: &Path, route: AntigravityRoute) -> AppResult<()> {
+    remove_regular_file_if_exists(&route.fallback_file(gemini_dir));
+    if route.file_only {
+        return Ok(());
+    }
+    delete_os_keyring_secret(route.keyring_user())
 }
 
 #[cfg(target_os = "macos")]
@@ -978,6 +1101,20 @@ fn write_os_keyring_secret(user: &str, secret: &str) -> AppResult<()> {
         };
         return Err(AppError::Vault(detail));
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn delete_os_keyring_secret(user: &str) -> AppResult<()> {
+    if !macos_security_item_exists(KEYRING_SERVICE, user) {
+        return Ok(());
+    }
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", KEYRING_SERVICE, "-a", user])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
     Ok(())
 }
 
@@ -1096,6 +1233,33 @@ fn write_os_keyring_secret(user: &str, secret: &str) -> AppResult<()> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn delete_os_keyring_secret(user: &str) -> AppResult<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+
+    let target_name = format!("{KEYRING_SERVICE}:{user}");
+    let target_wide: Vec<u16> = OsStr::new(&target_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `target_wide` is null-terminated UTF-16 valid for the duration of `CredDeleteW`.
+    unsafe {
+        match CredDeleteW(PCWSTR(target_wide.as_ptr()), CRED_TYPE_GENERIC, Some(0)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            Err(err) => Err(AppError::Vault(format!(
+                "清理 Windows 凭据管理器中的旧 Antigravity 凭据失败: {err}"
+            ))),
+        }
+    }
+}
+
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn read_os_keyring_secret(user: &str) -> AppResult<Option<String>> {
     let output = match std::process::Command::new("secret-tool")
@@ -1155,6 +1319,17 @@ fn write_os_keyring_secret(user: &str, secret: &str) -> AppResult<()> {
             "Linux secret-tool 写入失败: {stderr}"
         )));
     }
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn delete_os_keyring_secret(user: &str) -> AppResult<()> {
+    let _ = std::process::Command::new("secret-tool")
+        .args(["clear", "service", KEYRING_SERVICE, "username", user])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
     Ok(())
 }
 
@@ -1275,6 +1450,10 @@ mod tests {
                     .insert((r.keyring_user(), r.file_only), raw.to_owned());
                 Ok(())
             },
+            |r| {
+                store.borrow_mut().remove(&(r.keyring_user(), r.file_only));
+                Ok(())
+            },
         )
         .unwrap();
 
@@ -1337,6 +1516,7 @@ mod tests {
                     .insert((r.keyring_user(), r.file_only), raw.to_owned());
                 Ok(())
             },
+            |_| panic!("must not delete opposite slot on write failure"),
         )
         .unwrap_err();
 
@@ -1380,11 +1560,121 @@ mod tests {
             |_| Ok(None),
             |_, _| panic!("must not write oversized blob"),
             |_, _| Ok(()),
+            |_| panic!("must not delete opposite slot when oversized"),
         )
         .unwrap_err();
 
         assert!(err.to_string().contains("2560"));
         assert!(!gemini.join(UNIFIED_MARKER).exists());
         assert!(profile.join(CREDENTIAL_USER_SCOPE_FILE).exists());
+    }
+
+    #[test]
+    fn token_expiry_check_should_detect_expired_expiring_and_fresh_tokens() {
+        let now = DateTime::parse_from_rfc3339("2026-12-29T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make_blob = |expiry: Option<&str>, at: &str| {
+            let exp_part = expiry
+                .map(|e| format!(r#","expiry":"{e}""#))
+                .unwrap_or_default();
+            let raw = format!(
+                r#"{{"id_token_email":"dev@example.test","token":{{"access_token":"{at}","refresh_token":"rt_1"{exp_part}}}}}"#
+            );
+            parse_antigravity_blob(&raw, false).unwrap()
+        };
+
+        // Already expired
+        let expired = make_blob(Some("2026-12-29T07:58:00Z"), "at_1");
+        assert!(is_antigravity_token_expiring_soon_at(&expired, 300, now));
+
+        // Expiring within 5-minute lead window
+        let soon = make_blob(Some("2026-12-29T08:04:00Z"), "at_1");
+        assert!(is_antigravity_token_expiring_soon_at(&soon, 300, now));
+
+        // Fresh beyond lead window
+        let fresh = make_blob(Some("2026-12-29T08:30:00Z"), "at_1");
+        assert!(!is_antigravity_token_expiring_soon_at(&fresh, 300, now));
+
+        // Missing expiry field
+        let no_expiry = make_blob(None, "at_1");
+        assert!(is_antigravity_token_expiring_soon_at(&no_expiry, 300, now));
+
+        // Missing access_token (only refresh_token)
+        let no_access = make_blob(Some("2026-12-29T08:30:00Z"), "");
+        assert!(is_antigravity_token_expiring_soon_at(&no_access, 300, now));
+        assert!(has_antigravity_refresh_token(&no_access));
+    }
+
+    #[test]
+    fn safe_switch_should_clean_up_stale_opposite_slot_after_verified_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("app_data");
+        let gemini = dir.path().join(".gemini");
+        let profile = dir.path().join("Antigravity");
+        fs::create_dir_all(gemini.join(CLI_DIR)).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+
+        // Start in unified mode with stale unified artifacts
+        fs::write(gemini.join(UNIFIED_MARKER), "").unwrap();
+        fs::write(gemini.join(FALLBACK_UNIFIED_FILE), "stale-unified-fallback").unwrap();
+        fs::write(
+            gemini.join(CLI_DIR).join(CLI_UNIFIED_TOKEN_FILE),
+            "stale-unified-cli",
+        )
+        .unwrap();
+        fs::write(gemini.join(CLI_DIR).join(CLI_UNIFIED_SESSION_FILE), "").unwrap();
+
+        let store: RefCell<HashMap<(&'static str, bool), String>> = RefCell::new(HashMap::new());
+        store.borrow_mut().insert(
+            (UNIFIED_USER, false),
+            r#"{"token":{"access_token":"u_at","refresh_token":"u_rt"},"id_token_email":"uni@example.test","unified":true}"#
+                .to_owned(),
+        );
+
+        let legacy_target = parse_antigravity_blob(
+            r#"{"id_token_email":"legacy@example.test","token":{"access_token":"l_at","refresh_token":"l_rt","expiry":"2026-12-30T00:00:00Z"}}"#,
+            false,
+        )
+        .unwrap();
+        assert!(!legacy_target.unified);
+
+        safe_switch_native_credential_with_ops(
+            &app_data,
+            &gemini,
+            Some(&profile),
+            &legacy_target,
+            false,
+            SystemTime::now(),
+            true,
+            |r| Ok(store.borrow().get(&(r.keyring_user(), r.file_only)).cloned()),
+            |r, payload| {
+                store
+                    .borrow_mut()
+                    .insert((r.keyring_user(), r.file_only), payload.to_owned());
+                Ok(())
+            },
+            |r, raw| {
+                store
+                    .borrow_mut()
+                    .insert((r.keyring_user(), r.file_only), raw.to_owned());
+                Ok(())
+            },
+            |r| {
+                store.borrow_mut().remove(&(r.keyring_user(), r.file_only));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Target legacy slot populated; stale unified slot & files cleaned up
+        assert!(store.borrow().contains_key(&(LEGACY_USER, false)));
+        assert!(!store.borrow().contains_key(&(UNIFIED_USER, false)));
+        assert!(!gemini.join(UNIFIED_MARKER).exists());
+        assert!(!gemini.join(FALLBACK_UNIFIED_FILE).exists());
+        assert!(!gemini.join(CLI_DIR).join(CLI_UNIFIED_TOKEN_FILE).exists());
+        assert!(!gemini.join(CLI_DIR).join(CLI_UNIFIED_SESSION_FILE).exists());
+        assert!(gemini.join(CLI_DIR).join(CLI_TOKEN_FILE).is_file());
     }
 }

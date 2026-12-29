@@ -142,6 +142,17 @@ pub async fn fetch_antigravity_quota_via_cli(
     app_data_dir: &Path,
     blob: &mut AntigravityCredentialBlob,
 ) -> AppResult<AntigravityQuotaOutcome> {
+    fetch_antigravity_quota_via_cli_with_refresh(app_data_dir, blob, false).await
+}
+
+/// Same as `fetch_antigravity_quota_via_cli`, with an option (`force_token_refresh`) to mark
+/// the isolated token's expiry in the past so `agy` proactively mints a fresh access token
+/// before switching Antigravity Desktop accounts.
+pub async fn fetch_antigravity_quota_via_cli_with_refresh(
+    app_data_dir: &Path,
+    blob: &mut AntigravityCredentialBlob,
+    force_token_refresh: bool,
+) -> AppResult<AntigravityQuotaOutcome> {
     let binary = find_agy_cli().ok_or_else(|| {
         AppError::InvalidInput(
             "未检测到官方 agy CLI（建议先安装或执行 Antigravity CLI 初始化后再刷新额度）"
@@ -173,7 +184,15 @@ pub async fn fetch_antigravity_quota_via_cli(
     // Try the blob's recorded unified mode first; if a backup-imported token has no access_token
     // and fails auth, retry once with the alternate storage mode (legacy vs unified).
     let first_unified = blob.unified;
-    match run_isolated_agy_usage(&binary, app_data_dir, blob, first_unified).await {
+    match run_isolated_agy_usage(
+        &binary,
+        app_data_dir,
+        blob,
+        first_unified,
+        force_token_refresh,
+    )
+    .await
+    {
         Ok(outcome) => Ok(outcome),
         Err(first_err) => {
             let had_no_access = blob
@@ -182,8 +201,14 @@ pub async fn fetch_antigravity_quota_via_cli(
                 .map(str::trim)
                 .map_or(true, str::is_empty);
             if had_no_access {
-                if let Ok(outcome) =
-                    run_isolated_agy_usage(&binary, app_data_dir, blob, !first_unified).await
+                if let Ok(outcome) = run_isolated_agy_usage(
+                    &binary,
+                    app_data_dir,
+                    blob,
+                    !first_unified,
+                    force_token_refresh,
+                )
+                .await
                 {
                     blob.unified = !first_unified;
                     return Ok(outcome);
@@ -194,11 +219,19 @@ pub async fn fetch_antigravity_quota_via_cli(
     }
 }
 
+/// Returns `true` when an `agy` CLI error indicates revoked/invalid OAuth credentials
+/// requiring user re-authentication (as opposed to transient network or missing-CLI errors).
+pub fn is_antigravity_reauth_error(err: &AppError) -> bool {
+    let msg = err.to_string();
+    msg.contains("登录态已失效") || msg.contains("验证该账号身份")
+}
+
 async fn run_isolated_agy_usage(
     binary: &Path,
     app_data_dir: &Path,
     blob: &mut AntigravityCredentialBlob,
     use_unified: bool,
+    force_token_refresh: bool,
 ) -> AppResult<AntigravityQuotaOutcome> {
     let tmp_dir = create_private_temp_home()?;
     let home = tmp_dir.path();
@@ -214,7 +247,7 @@ async fn run_isolated_agy_usage(
     } else {
         CLI_TOKEN_FILE
     };
-    let payload_str = build_cli_token_payload(blob, use_unified)?;
+    let payload_str = build_cli_token_payload(blob, use_unified, force_token_refresh)?;
     write_private_atomic(&profile_dir.join(token_filename), payload_str.as_bytes())?;
     if use_unified {
         write_private_atomic(&profile_dir.join(CLI_UNIFIED_SESSION_FILE), b"")?;
@@ -298,6 +331,7 @@ fn get_or_create_installation_id(app_data_dir: &Path, email: &str) -> AppResult<
 fn build_cli_token_payload(
     blob: &AntigravityCredentialBlob,
     use_unified: bool,
+    force_token_refresh: bool,
 ) -> AppResult<String> {
     // Preserve native payload fields when available (especially expiry/id_token/scope),
     // ensuring `auth_method`, `id_token_email`, and `token.expiry` are present for `agy`.
@@ -328,12 +362,13 @@ fn build_cli_token_payload(
             token_obj.insert("refresh_token".to_owned(), Value::String(rt.clone()));
         }
     }
-    // If expiry is missing (e.g. from backup import), set a past RFC3339 timestamp so `agy` refreshes cleanly!
+    // If expiry is missing (e.g. from backup import) or refresh is forced before switching,
+    // set a past RFC3339 timestamp so `agy` proactively mints a fresh 1h access_token.
     let has_expiry = token_obj
         .get("expiry")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    if !has_expiry {
+    if force_token_refresh || !has_expiry {
         let expired_ts = (Utc::now() - chrono::Duration::hours(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         token_obj.insert("expiry".to_owned(), Value::String(expired_ts));
@@ -402,7 +437,21 @@ fn adopt_renewed_cli_token(token_file: &Path, blob: &mut AntigravityCredentialBl
     if let Some(idt) = new_idt {
         blob.id_token = Some(idt);
     }
-    blob.raw_payload_json = raw.trim().to_owned();
+    let mut patched = val;
+    if let Some(obj) = patched.as_object_mut() {
+        let has_email = obj
+            .get("id_token_email")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_email && !blob.email.trim().is_empty() {
+            obj.insert(
+                "id_token_email".to_owned(),
+                Value::String(blob.email.trim().to_owned()),
+            );
+        }
+    }
+    blob.raw_payload_json =
+        serde_json::to_string(&patched).unwrap_or_else(|_| raw.trim().to_owned());
     blob.saved_at = Utc::now().to_rfc3339();
     true
 }
@@ -623,5 +672,75 @@ mod tests {
         let sample = br#"{"status":"ERROR","error":"invalid_grant: token expired"}"#;
         let err = parse_agy_usage_cli_json(sample, b"", false).unwrap_err();
         assert!(err.to_string().contains("登录态已失效"));
+        assert!(is_antigravity_reauth_error(&err));
+    }
+
+    #[test]
+    fn reauth_error_classifier_should_ignore_transient_and_missing_cli_errors() {
+        let timeout_err =
+            AppError::InvalidInput("官方 agy 查询额度超时，请检查网络连接".to_owned());
+        assert!(!is_antigravity_reauth_error(&timeout_err));
+
+        let missing_cli = AppError::InvalidInput("未检测到官方 agy CLI".to_owned());
+        assert!(!is_antigravity_reauth_error(&missing_cli));
+
+        let verify_err =
+            AppError::InvalidInput("Google 要求验证该账号身份，请在浏览器完成验证后重试".to_owned());
+        assert!(is_antigravity_reauth_error(&verify_err));
+    }
+
+    #[test]
+    fn build_cli_token_payload_should_backdate_expiry_when_force_refresh_requested() {
+        let future = (Utc::now() + chrono::Duration::minutes(3)).to_rfc3339();
+        let blob = AntigravityCredentialBlob {
+            email: "dev@example.test".to_owned(),
+            raw_payload_json: format!(
+                r#"{{"id_token_email":"dev@example.test","token":{{"access_token":"at_old","refresh_token":"rt_1","expiry":"{future}"}}}}"#
+            ),
+            access_token: Some("at_old".to_owned()),
+            refresh_token: Some("rt_1".to_owned()),
+            id_token: None,
+            unified: false,
+            saved_at: Utc::now().to_rfc3339(),
+        };
+
+        let kept: Value =
+            serde_json::from_str(&build_cli_token_payload(&blob, false, false).unwrap()).unwrap();
+        assert_eq!(kept["token"]["expiry"].as_str(), Some(future.as_str()));
+
+        let forced: Value =
+            serde_json::from_str(&build_cli_token_payload(&blob, false, true).unwrap()).unwrap();
+        let forced_exp = chrono::DateTime::parse_from_rfc3339(
+            forced["token"]["expiry"].as_str().unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc);
+        assert!(forced_exp < Utc::now());
+    }
+
+    #[test]
+    fn adopt_renewed_cli_token_should_patch_missing_email_and_update_access_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join(CLI_TOKEN_FILE);
+        fs::write(
+            &token_file,
+            r#"{"token":{"access_token":"at_new","refresh_token":"rt_1","expiry":"2026-12-30T00:00:00Z"}}"#,
+        )
+        .unwrap();
+
+        let mut blob = AntigravityCredentialBlob {
+            email: "dev@example.test".to_owned(),
+            raw_payload_json: r#"{"id_token_email":"dev@example.test","token":{"access_token":"at_old","refresh_token":"rt_1"}}"#.to_owned(),
+            access_token: Some("at_old".to_owned()),
+            refresh_token: Some("rt_1".to_owned()),
+            id_token: None,
+            unified: false,
+            saved_at: "2026-12-29T00:00:00Z".to_owned(),
+        };
+
+        assert!(adopt_renewed_cli_token(&token_file, &mut blob));
+        assert_eq!(blob.access_token.as_deref(), Some("at_new"));
+        let parsed: Value = serde_json::from_str(&blob.raw_payload_json).unwrap();
+        assert_eq!(parsed["id_token_email"], "dev@example.test");
     }
 }

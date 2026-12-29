@@ -149,6 +149,11 @@ export function CodexView({
         `已切至 ${maskEmail(acc.email, masked)}${migratedNote} · ${res.reload.message}`,
       );
     } catch (err) {
+      onRefreshLogs();
+      void api
+        .listAccounts()
+        .then(onAccountsChange)
+        .catch(() => {});
       onNotify(String(err));
     } finally {
       setSwitchingId(null);
