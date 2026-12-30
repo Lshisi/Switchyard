@@ -10,11 +10,14 @@ use crate::adapters::codex::auth_store::{
 };
 use crate::adapters::codex::quota::fetch_codex_usage;
 use crate::commands::{
-    auto_refresh_stale_quotas, ensure_fresh_codex_credential, AppState, AutoRefreshScope,
+    auto_refresh_stale_quotas, decorate_accounts_with_agy, ensure_fresh_codex_credential, AppState,
+    AutoRefreshScope,
 };
 use crate::core::atomic_config::create_config_backup;
 use crate::core::warmup::{
-    compute_next_idle_retry, evaluate_codex_warmup, send_codex_warmup_ping, WarmupWindowRecord,
+    compute_next_idle_retry, evaluate_codex_warmup, is_prev_reset_expired,
+    order_codex_accounts_for_warmup, send_codex_warmup_ping, WarmupChainTracker,
+    WarmupWindowRecord, FIVE_HOURS_SECS,
 };
 use crate::models::PlatformKind;
 
@@ -74,10 +77,7 @@ async fn run_scheduled_tick(app: &AppHandle) {
         let Ok(all) = guard.db.list_accounts() else {
             return;
         };
-        let codex: Vec<_> = all
-            .into_iter()
-            .filter(|a| a.platform == PlatformKind::Codex && a.enabled && a.has_oauth_credential)
-            .collect();
+        let cached_agy = guard.active_antigravity_identity.clone();
         let official_models = guard
             .db
             .list_models()
@@ -86,6 +86,15 @@ async fn run_scheduled_tick(app: &AppHandle) {
             .filter(|m| m.source_type == "official")
             .collect::<Vec<_>>();
         let cache_path = guard.app_data_dir.join("codex-official-models.cache.json");
+        drop(guard);
+
+        let (decorated, _, _) = decorate_accounts_with_agy(all, cached_agy.as_deref());
+        let codex = order_codex_accounts_for_warmup(
+            decorated
+                .into_iter()
+                .filter(|a| a.platform == PlatformKind::Codex && a.enabled && a.has_oauth_credential)
+                .collect(),
+        );
         (settings, codex, official_models, cache_path)
     };
 
@@ -102,14 +111,15 @@ async fn run_scheduled_tick(app: &AppHandle) {
         .map(|peers| peers.iter().any(|p| p.role == "leader"))
         .unwrap_or(false);
 
-    // 1. Sequential Codex warmup (at most 1 account per wall-clock beat)
-    if settings.codex_warmup_enabled && !deferred_to_lan_leader {
+    // 1. Sequential Codex scheduled warmup & independent relay warmup (at most 1 account per beat)
+    if (settings.codex_warmup_enabled || settings.codex_warmup_relay_enabled)
+        && !deferred_to_lan_leader
+    {
         let now = Utc::now();
-        let mut prev_threshold_met = true;
+        let mut chain = WarmupChainTracker::new();
 
-        for (idx, acc) in codex_accounts.iter().enumerate() {
-            let chain_unlocked =
-                idx == 0 || settings.codex_warmup_chain_threshold == 0 || prev_threshold_met;
+        for acc in &codex_accounts {
+            let chain_ctx = chain.context_and_advance(acc);
             let prev_state = state
                 .core
                 .lock()
@@ -118,15 +128,7 @@ async fn run_scheduled_tick(app: &AppHandle) {
                 .flatten();
 
             let decision =
-                evaluate_codex_warmup(acc, &settings, prev_state.as_ref(), chain_unlocked, now);
-
-            let used_pct = acc
-                .quota
-                .as_ref()
-                .and_then(|q| q.hourly_remaining_percent)
-                .map(|rem| 100 - rem)
-                .unwrap_or(0);
-            prev_threshold_met = used_pct >= settings.codex_warmup_chain_threshold as i32;
+                evaluate_codex_warmup(acc, &settings, prev_state.as_ref(), chain_ctx, now);
 
             if !decision.should_warmup {
                 continue;
@@ -211,7 +213,20 @@ async fn run_scheduled_tick(app: &AppHandle) {
                         .trim()
                         .to_owned();
                     next_state.pending = true;
-                    next_state.failed_count += 1;
+                    let prev_expired =
+                        is_prev_reset_expired(next_state.last_resets_at.as_deref(), now);
+                    next_state.failed_count = if prev_expired {
+                        1
+                    } else {
+                        next_state.failed_count + 1
+                    };
+                    next_state.last_resets_at = acc
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.hourly_reset_at.clone())
+                        .or_else(|| {
+                            Some((now + chrono::Duration::seconds(FIVE_HOURS_SECS)).to_rfc3339())
+                        });
                     next_state.next_retry_at =
                         Some(compute_next_idle_retry(next_state.failed_count, now));
                     if let Ok(g) = state.core.lock() {

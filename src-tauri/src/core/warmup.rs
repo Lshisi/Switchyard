@@ -23,7 +23,8 @@ pub const WARM_RETRY_BASE_SECS: i64 = 15 * 60;
 pub const WARM_RETRY_MAX_SECS: i64 = 4 * 3600;
 const DAILY_SLACK_SECS: i64 = 30 * 60;
 const WARM_IDLE_SLACK_SECS: i64 = 10 * 60;
-const FIVE_HOURS_SECS: i64 = 5 * 3600;
+const RESET_MATCH_TOLERANCE_SECS: i64 = 120;
+pub const FIVE_HOURS_SECS: i64 = 5 * 3600;
 const WARMUP_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const WARMUP_CLI_TIMEOUT: Duration = Duration::from_secs(45);
 const WARMUP_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -68,17 +69,110 @@ pub struct WarmupRunOutcome {
     pub executed_at: String,
 }
 
-/// Evaluates whether a Codex account's 5h / weekly window is due for warmup at `now_utc`,
-/// following Magpie's idempotent `codex_warmup.go` & `warmup_daily.go` rules:
-/// - Skip exhausted accounts when `skip_paid_credits` is enabled (prevents paid overage charges).
-/// - Honor `heldForDay`: if an on-reset warmup falls within 5h of the configured daily start time,
-///   defer it until the daily start time so the window aligns with the user's workday.
-/// - Enforce `WARM_MAX_TRIES` (3) and exponential idle retry backoff (15m -> 4h).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarmupChainContext {
+    /// True for the first usable account in the ordered chain (the currently active Codex
+    /// account if one is active, otherwise the first enabled usable account).
+    pub is_primary: bool,
+    /// Preceding usable account's 5h consumed percentage (`0..=100`), when `!is_primary`.
+    pub prev_used_percent: Option<i32>,
+    /// True when the preceding usable account's weekly quota is exhausted (`0%` remaining).
+    pub prev_weekly_exhausted: bool,
+}
+
+impl WarmupChainContext {
+    /// Standalone / primary (index 0) account context.
+    pub const fn primary() -> Self {
+        Self {
+            is_primary: true,
+            prev_used_percent: None,
+            prev_weekly_exhausted: false,
+        }
+    }
+}
+
+/// Rotates Codex accounts so the currently active usable official account sits at index 0
+/// while preserving circular order for the remaining accounts.
+pub fn order_codex_accounts_for_warmup(mut accounts: Vec<AccountSummary>) -> Vec<AccountSummary> {
+    if let Some(active_pos) = accounts.iter().position(|a| {
+        a.is_active && a.enabled && a.has_oauth_credential && !a.requires_reauth
+    }) {
+        accounts.rotate_left(active_pos);
+    }
+    accounts
+}
+
+/// Stateful helper that tracks primary vs follower position and predecessor quota consumption
+/// across ordered Codex accounts.
+#[derive(Debug, Default)]
+pub struct WarmupChainTracker {
+    seen_usable: usize,
+    prev_used_pct: Option<i32>,
+    prev_weekly_exhausted: bool,
+}
+
+impl WarmupChainTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Computes the chain context for `account` and advances the tracker if `account` is usable.
+    pub fn context_and_advance(&mut self, account: &AccountSummary) -> WarmupChainContext {
+        let usable = account.enabled && account.has_oauth_credential && !account.requires_reauth;
+        if !usable {
+            return WarmupChainContext::primary();
+        }
+
+        let is_primary = self.seen_usable == 0;
+        let ctx = WarmupChainContext {
+            is_primary,
+            prev_used_percent: if is_primary { None } else { self.prev_used_pct },
+            prev_weekly_exhausted: !is_primary && self.prev_weekly_exhausted,
+        };
+
+        let h5_used = account
+            .quota
+            .as_ref()
+            .and_then(|q| q.hourly_remaining_percent)
+            .map(|rem| (100 - rem).clamp(0, 100))
+            .unwrap_or(0);
+        let weekly_exhausted = account
+            .quota
+            .as_ref()
+            .and_then(|q| q.weekly_remaining_percent)
+            .is_some_and(|rem| rem <= 0);
+
+        self.seen_usable += 1;
+        self.prev_used_pct = Some(h5_used);
+        self.prev_weekly_exhausted = weekly_exhausted;
+
+        ctx
+    }
+}
+
+/// Returns true when a recorded reset timestamp has already passed at `now_utc`.
+pub fn is_prev_reset_expired(prev_reset_iso: Option<&str>, now_utc: DateTime<Utc>) -> bool {
+    prev_reset_iso
+        .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
+        .is_some_and(|dt| dt.with_timezone(&Utc) <= now_utc)
+}
+
+/// Evaluates whether a Codex account's 5h window is due for warmup at `now_utc` using two
+/// independent mechanisms:
+/// 1) **Scheduled / On-Reset Warmup** (`settings.codex_warmup_enabled`):
+///    Applies according to `settings.codex_warmup_scope` (`"active_only"` or `"all"`),
+///    honoring daily start time, on-reset trigger, and `heldForDay` deferral.
+/// 2) **Multi-Account Relay Warmup** (`settings.codex_warmup_relay_enabled`):
+///    Applies independently to non-primary idle accounts whenever the preceding usable account's
+///    5h usage reaches `settings.codex_warmup_chain_threshold` (or its weekly quota is exhausted).
+///
+/// Both mechanisms share safety guards: paid-credit exhaustion guard, `WARM_MAX_TRIES` (3)
+/// per reset cycle, same-reset deduplication (±120s jitter tolerance), and exponential backoff.
 pub fn evaluate_codex_warmup(
     account: &AccountSummary,
     settings: &AppSettings,
     prev_5h: Option<&WarmupWindowRecord>,
-    chain_unlocked: bool,
+    chain: WarmupChainContext,
     now_utc: DateTime<Utc>,
 ) -> WarmupDecision {
     if !account.enabled || !account.has_oauth_credential || account.requires_reauth {
@@ -114,7 +208,8 @@ pub fn evaluate_codex_warmup(
                 windows: Vec::new(),
             };
         }
-        if prev.failed_count >= WARM_MAX_TRIES {
+        let prev_expired = is_prev_reset_expired(prev.last_resets_at.as_deref(), now_utc);
+        if prev.failed_count >= WARM_MAX_TRIES && !prev_expired {
             return WarmupDecision {
                 should_warmup: false,
                 reason: "本周期失败已达上限（3 次），等待下一次重置".to_owned(),
@@ -148,63 +243,157 @@ pub fn evaluate_codex_warmup(
         };
     }
 
-    // 1. Check daily start schedule (`YYYY-MM-DD HH:MM`)
-    let daily_key = compute_due_daily_key(&settings.codex_warmup_daily_time, now_utc);
-    let already_ran_daily = daily_key
-        .as_deref()
-        .is_some_and(|dk| prev_5h.and_then(|p| p.last_daily_key.as_deref()) == Some(dk));
+    let already_warmed_same_reset = prev_5h.is_some_and(|p| {
+        p.warmed_at.is_some()
+            && same_reset_window(p.last_resets_at.as_deref(), h5_reset_at)
+    });
 
-    if let Some(dk) = daily_key {
-        if !already_ran_daily && chain_unlocked {
-            return WarmupDecision {
-                should_warmup: true,
-                reason: format!("命中每日定时开窗 ({})", settings.codex_warmup_daily_time),
-                daily_key: Some(dk),
-                windows: vec!["5h".to_owned()],
-            };
+    // 1. Independent Scheduled / On-Reset Warmup
+    let scope_all = settings.codex_warmup_scope.eq_ignore_ascii_case("all");
+    let in_scheduled_scope = settings.codex_warmup_enabled && (scope_all || chain.is_primary);
+    let scheduled_wait_reason: Option<String> = if in_scheduled_scope {
+        let daily_time = settings.codex_warmup_daily_time.trim();
+        let daily_key = compute_due_daily_key(daily_time, now_utc);
+        let already_ran_daily = daily_key
+            .as_deref()
+            .is_some_and(|dk| prev_5h.and_then(|p| p.last_daily_key.as_deref()) == Some(dk));
+
+        if let Some(dk) = daily_key {
+            if !already_ran_daily && !already_warmed_same_reset {
+                return WarmupDecision {
+                    should_warmup: true,
+                    reason: format!("命中每日定时开窗 ({daily_time})"),
+                    daily_key: Some(dk),
+                    windows: vec!["5h".to_owned()],
+                };
+            }
         }
-    }
 
-    // 2. Check on-reset warmup (with `heldForDay` deferral)
-    if settings.codex_warmup_on_reset && chain_unlocked {
-        if is_held_for_daily_start(&settings.codex_warmup_daily_time, now_utc) {
-            return WarmupDecision {
-                should_warmup: false,
-                reason: format!(
-                    "临近每日开窗时间（{}），已暂缓本次重置预热",
-                    settings.codex_warmup_daily_time
+        if settings.codex_warmup_on_reset {
+            if is_held_for_daily_start(daily_time, now_utc) {
+                Some(format!("临近每日开窗时间（{daily_time}），已暂缓本次重置预热"))
+            } else if !already_warmed_same_reset {
+                return WarmupDecision {
+                    should_warmup: true,
+                    reason: "检测到空闲/已重置窗口，执行开窗预热".to_owned(),
+                    daily_key: None,
+                    windows: vec!["5h".to_owned()],
+                };
+            } else {
+                Some("本周期已预热，无需重复发送".to_owned())
+            }
+        } else if already_warmed_same_reset || already_ran_daily {
+            Some("本周期已预热，无需重复发送".to_owned())
+        } else if !daily_time.is_empty() {
+            Some(describe_daily_wait_reason(daily_time, prev_5h, now_utc))
+        } else {
+            Some("未配置每日定时时间".to_owned())
+        }
+    } else {
+        None
+    };
+
+    // 2. Independent Multi-Account Relay Warmup
+    let in_relay_scope = settings.codex_warmup_relay_enabled && !chain.is_primary;
+    let relay_wait_reason: Option<String> = if in_relay_scope {
+        let threshold = settings.codex_warmup_chain_threshold.clamp(1, 100) as i32;
+        let threshold_met = chain.prev_weekly_exhausted
+            || chain.prev_used_percent.is_some_and(|used| used >= threshold);
+
+        if threshold_met {
+            if !already_warmed_same_reset {
+                let reason = if chain.prev_weekly_exhausted {
+                    "前置账号周额度已耗尽，执行接力预热".to_owned()
+                } else if let Some(used) = chain.prev_used_percent {
+                    format!("前置账号 5h 已用 {used}%（达 {threshold}% 阈值），执行接力预热")
+                } else {
+                    format!("前置账号消耗已达 {threshold}% 阈值，执行接力预热")
+                };
+                return WarmupDecision {
+                    should_warmup: true,
+                    reason,
+                    daily_key: None,
+                    windows: vec!["5h".to_owned()],
+                };
+            }
+            Some("本周期已预热，无需重复发送".to_owned())
+        } else {
+            Some(match chain.prev_used_percent {
+                Some(used) => format!(
+                    "等待前置账号 5h 消耗达到 {threshold}%（当前已用 {used}%，剩 {}%）",
+                    (100 - used).clamp(0, 100)
                 ),
-                daily_key: None,
-                windows: Vec::new(),
-            };
+                None => format!("等待前置账号 5h 消耗达到 {threshold}% 阈值后接力"),
+            })
         }
+    } else {
+        None
+    };
 
-        let already_warmed_same_reset = prev_5h
-            .and_then(|p| p.last_resets_at.as_deref())
-            .is_some_and(|prev_r| h5_reset_at == Some(prev_r) && prev_5h.and_then(|p| p.warmed_at.as_ref()).is_some());
-
-        if !already_warmed_same_reset {
-            return WarmupDecision {
-                should_warmup: true,
-                reason: "检测到空闲/已重置窗口，执行开窗预热".to_owned(),
-                daily_key: None,
-                windows: vec!["5h".to_owned()],
-            };
+    let reason = match (scheduled_wait_reason, relay_wait_reason) {
+        (Some(sched), Some(relay)) if sched == relay => sched,
+        (Some(sched), Some(relay)) => format!("{sched}；{relay}"),
+        (Some(sched), None) => sched,
+        (None, Some(relay)) => relay,
+        (None, None) => {
+            if !settings.codex_warmup_enabled && !settings.codex_warmup_relay_enabled {
+                "定时预热与多号接力均未开启".to_owned()
+            } else if settings.codex_warmup_enabled && !chain.is_primary {
+                "定时预热仅对当前活跃号生效，多号接力未开启".to_owned()
+            } else {
+                "主号未开启定时预热（多号接力仅作用于后续备用号）".to_owned()
+            }
         }
-    }
+    };
 
     WarmupDecision {
         should_warmup: false,
-        reason: if !chain_unlocked {
-            format!(
-                "等待前置账号消耗达到 {}% 阈值后接力",
-                settings.codex_warmup_chain_threshold
-            )
-        } else {
-            "本周期已预热，无需重复发送".to_owned()
-        },
+        reason,
         daily_key: None,
         windows: Vec::new(),
+    }
+}
+
+fn same_reset_window(prev_reset_iso: Option<&str>, current_reset_iso: Option<&str>) -> bool {
+    let (Some(prev_iso), Some(cur_iso)) = (prev_reset_iso, current_reset_iso) else {
+        return false;
+    };
+    match (
+        DateTime::parse_from_rfc3339(prev_iso),
+        DateTime::parse_from_rfc3339(cur_iso),
+    ) {
+        (Ok(prev_dt), Ok(cur_dt)) => {
+            prev_dt
+                .with_timezone(&Utc)
+                .signed_duration_since(cur_dt.with_timezone(&Utc))
+                .num_seconds()
+                .abs()
+                <= RESET_MATCH_TOLERANCE_SECS
+        }
+        _ => prev_iso == cur_iso,
+    }
+}
+
+fn describe_daily_wait_reason(
+    daily_hhmm: &str,
+    prev_5h: Option<&WarmupWindowRecord>,
+    now_utc: DateTime<Utc>,
+) -> String {
+    let Ok(target_time) = NaiveTime::parse_from_str(daily_hhmm.trim(), "%H:%M") else {
+        return "每日定时时间格式无效".to_owned();
+    };
+    let now_local = now_utc.with_timezone(&Local);
+    let today_target_naive = now_local.date_naive().and_time(target_time);
+    let Some(target_local) = Local.from_local_datetime(&today_target_naive).earliest() else {
+        return format!("等待每日定时开窗 ({daily_hhmm})");
+    };
+    let today_key = target_local.format("%Y-%m-%d %H:%M").to_string();
+    if prev_5h.and_then(|p| p.last_daily_key.as_deref()) == Some(today_key.as_str()) {
+        format!("今日 {daily_hhmm} 已定时预热，等待明日")
+    } else if now_local < target_local {
+        format!("等待每日定时开窗 ({daily_hhmm})")
+    } else {
+        format!("已过今日定时窗口 ({daily_hhmm})，等待明日或手动预热")
     }
 }
 
@@ -840,7 +1029,13 @@ mod tests {
             codex_warmup_skip_paid_credits: true,
             ..AppSettings::default()
         };
-        let decision = evaluate_codex_warmup(&acc, &settings, None, true, Utc::now());
+        let decision = evaluate_codex_warmup(
+            &acc,
+            &settings,
+            None,
+            WarmupChainContext::primary(),
+            Utc::now(),
+        );
         assert!(!decision.should_warmup);
         assert!(decision.reason.contains("Credits"));
     }
@@ -858,9 +1053,40 @@ mod tests {
             failed_count: WARM_MAX_TRIES,
             ..WarmupWindowRecord::default()
         };
-        let decision = evaluate_codex_warmup(&acc, &settings, Some(&prev), true, Utc::now());
+        let decision = evaluate_codex_warmup(
+            &acc,
+            &settings,
+            Some(&prev),
+            WarmupChainContext::primary(),
+            Utc::now(),
+        );
         assert!(!decision.should_warmup);
         assert!(decision.reason.contains("上限"));
+    }
+
+    #[test]
+    fn warmup_should_recover_after_max_failed_tries_once_previous_reset_expires() {
+        let now = Utc::now();
+        let acc = sample_account(Some(100), Some(100));
+        let settings = AppSettings {
+            codex_warmup_enabled: true,
+            codex_warmup_on_reset: true,
+            codex_warmup_daily_time: "".to_owned(),
+            ..AppSettings::default()
+        };
+        let prev = WarmupWindowRecord {
+            failed_count: WARM_MAX_TRIES,
+            last_resets_at: Some((now - chrono::Duration::minutes(5)).to_rfc3339()),
+            ..WarmupWindowRecord::default()
+        };
+        let decision = evaluate_codex_warmup(
+            &acc,
+            &settings,
+            Some(&prev),
+            WarmupChainContext::primary(),
+            now,
+        );
+        assert!(decision.should_warmup);
     }
 
     #[test]
@@ -872,8 +1098,238 @@ mod tests {
             codex_warmup_daily_time: "".to_owned(),
             ..AppSettings::default()
         };
-        let decision = evaluate_codex_warmup(&acc, &settings, None, true, Utc::now());
+        let decision = evaluate_codex_warmup(
+            &acc,
+            &settings,
+            None,
+            WarmupChainContext::primary(),
+            Utc::now(),
+        );
         assert!(decision.should_warmup);
+    }
+
+    #[test]
+    fn daily_mode_relay_should_trigger_next_account_once_predecessor_reaches_threshold() {
+        let local_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let local_1510 = Local
+            .from_local_datetime(&local_date.and_hms_opt(15, 10, 0).unwrap())
+            .earliest()
+            .unwrap();
+        let now_utc = local_1510.with_timezone(&Utc);
+
+        let settings = AppSettings {
+            codex_warmup_enabled: true,
+            codex_warmup_on_reset: false,
+            codex_warmup_daily_time: "06:30".to_owned(),
+            codex_warmup_scope: "active_only".to_owned(),
+            codex_warmup_relay_enabled: true,
+            codex_warmup_chain_threshold: 70,
+            codex_warmup_skip_paid_credits: true,
+            ..AppSettings::default()
+        };
+
+        // Case 1: Predecessor at 57% remaining (43% used < 70%) -> standby must wait with clear reason
+        let mut primary = sample_account(Some(57), Some(77));
+        primary.id = "primary".to_owned();
+        primary.is_active = true;
+        let mut standby = sample_account(Some(100), Some(84));
+        standby.id = "standby".to_owned();
+        standby.quota.as_mut().unwrap().hourly_reset_at =
+            Some((now_utc + chrono::Duration::minutes(299)).to_rfc3339());
+
+        let mut tracker = WarmupChainTracker::new();
+        let _ = tracker.context_and_advance(&primary);
+        let standby_ctx = tracker.context_and_advance(&standby);
+        let wait_decision = evaluate_codex_warmup(&standby, &settings, None, standby_ctx, now_utc);
+        assert!(!wait_decision.should_warmup);
+        assert!(wait_decision.reason.contains("70%"));
+        assert!(wait_decision.reason.contains("43%"));
+
+        // Case 2: Predecessor drops to 28% remaining (72% used >= 70%) at 15:10 (outside 06:30 daily window)
+        // -> standby MUST immediately relay-warm!
+        primary.quota.as_mut().unwrap().hourly_reset_at =
+            Some((now_utc + chrono::Duration::minutes(200)).to_rfc3339());
+        primary.quota.as_mut().unwrap().hourly_remaining_percent = Some(28);
+
+        let mut tracker = WarmupChainTracker::new();
+        let _ = tracker.context_and_advance(&primary);
+        let standby_ctx = tracker.context_and_advance(&standby);
+        let relay_decision = evaluate_codex_warmup(&standby, &settings, None, standby_ctx, now_utc);
+        assert!(relay_decision.should_warmup);
+        assert!(relay_decision.reason.contains("72%"));
+        assert!(relay_decision.reason.contains("接力"));
+
+        // Case 3: Immediately after warmup (within ±120s reset_at jitter), do NOT double-warm
+        let prev = WarmupWindowRecord {
+            account_id: standby.id.clone(),
+            window_name: "5h".to_owned(),
+            warmed_at: Some((now_utc - chrono::Duration::seconds(30)).to_rfc3339()),
+            last_resets_at: Some(
+                (now_utc + chrono::Duration::minutes(299) + chrono::Duration::seconds(2))
+                    .to_rfc3339(),
+            ),
+            ..WarmupWindowRecord::default()
+        };
+        let dedup_decision =
+            evaluate_codex_warmup(&standby, &settings, Some(&prev), standby_ctx, now_utc);
+        assert!(!dedup_decision.should_warmup);
+    }
+
+    #[test]
+    fn relay_should_work_independently_when_scheduled_warmup_is_disabled() {
+        let now_utc = Utc::now();
+        let settings = AppSettings {
+            codex_warmup_enabled: false,
+            codex_warmup_relay_enabled: true,
+            codex_warmup_chain_threshold: 70,
+            codex_warmup_skip_paid_credits: true,
+            ..AppSettings::default()
+        };
+
+        let mut primary = sample_account(Some(25), Some(80));
+        primary.id = "primary".to_owned();
+        primary.is_active = true;
+        primary.quota.as_mut().unwrap().hourly_reset_at =
+            Some((now_utc + chrono::Duration::minutes(200)).to_rfc3339());
+
+        let mut standby = sample_account(Some(100), Some(90));
+        standby.id = "standby".to_owned();
+
+        let mut tracker = WarmupChainTracker::new();
+        let primary_ctx = tracker.context_and_advance(&primary);
+        let standby_ctx = tracker.context_and_advance(&standby);
+
+        // Even if primary were idle, primary must NOT auto-warm when scheduled warmup is disabled
+        let idle_primary = sample_account(Some(100), Some(100));
+        let primary_decision =
+            evaluate_codex_warmup(&idle_primary, &settings, None, primary_ctx, now_utc);
+        assert!(!primary_decision.should_warmup);
+
+        // Standby MUST trigger via independent relay because predecessor used 75% >= 70%
+        let standby_decision =
+            evaluate_codex_warmup(&standby, &settings, None, standby_ctx, now_utc);
+        assert!(standby_decision.should_warmup);
+        assert!(standby_decision.reason.contains("75%"));
+        assert!(standby_decision.reason.contains("接力"));
+    }
+
+    #[test]
+    fn scheduled_scope_should_control_standby_independently_of_relay() {
+        let local_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let local_0635 = Local
+            .from_local_datetime(&local_date.and_hms_opt(6, 35, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut primary = sample_account(Some(100), Some(100));
+        primary.id = "primary".to_owned();
+        primary.is_active = true;
+        let mut standby = sample_account(Some(100), Some(100));
+        standby.id = "standby".to_owned();
+
+        let mut tracker = WarmupChainTracker::new();
+        let primary_ctx = tracker.context_and_advance(&primary);
+        let standby_ctx = tracker.context_and_advance(&standby);
+
+        // Scope = active_only + relay enabled (primary 0% used): primary triggers at 06:35, standby waits
+        let active_only = AppSettings {
+            codex_warmup_enabled: true,
+            codex_warmup_on_reset: false,
+            codex_warmup_daily_time: "06:30".to_owned(),
+            codex_warmup_scope: "active_only".to_owned(),
+            codex_warmup_relay_enabled: true,
+            codex_warmup_chain_threshold: 70,
+            ..AppSettings::default()
+        };
+        assert!(evaluate_codex_warmup(&primary, &active_only, None, primary_ctx, local_0635).should_warmup);
+        assert!(!evaluate_codex_warmup(&standby, &active_only, None, standby_ctx, local_0635).should_warmup);
+
+        // Scope = all + relay enabled (primary 0% used): standby ALSO triggers at 06:35 because scope is decoupled
+        let all_scope = AppSettings {
+            codex_warmup_scope: "all".to_owned(),
+            ..active_only
+        };
+        let standby_all =
+            evaluate_codex_warmup(&standby, &all_scope, None, standby_ctx, local_0635);
+        assert!(standby_all.should_warmup);
+        assert!(standby_all.reason.contains("06:30"));
+    }
+
+    #[test]
+    fn order_codex_accounts_for_warmup_should_rotate_active_account_to_front() {
+        let mut a = sample_account(Some(100), Some(100));
+        a.id = "a".to_owned();
+        let mut b = sample_account(Some(25), Some(80));
+        b.id = "b".to_owned();
+        b.is_active = true;
+        let mut c = sample_account(Some(100), Some(100));
+        c.id = "c".to_owned();
+
+        let ordered = order_codex_accounts_for_warmup(vec![a, b, c]);
+        let ids: Vec<&str> = ordered.iter().map(|acc| acc.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a"]);
+    }
+
+    #[test]
+    fn chain_tracker_should_skip_unusable_accounts_and_unlock_on_weekly_exhaustion() {
+        let mut primary = sample_account(Some(100), Some(0));
+        primary.id = "primary".to_owned();
+        let mut broken = sample_account(Some(100), Some(100));
+        broken.id = "broken".to_owned();
+        broken.requires_reauth = true;
+        let mut standby = sample_account(Some(100), Some(90));
+        standby.id = "standby".to_owned();
+
+        let mut tracker = WarmupChainTracker::new();
+        let _ = tracker.context_and_advance(&primary);
+        let _ = tracker.context_and_advance(&broken);
+        let standby_ctx = tracker.context_and_advance(&standby);
+        assert!(!standby_ctx.is_primary);
+        assert!(standby_ctx.prev_weekly_exhausted);
+    }
+
+    #[test]
+    fn daily_mode_primary_outside_window_should_report_schedule_status_accurately() {
+        let local_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let local_0500 = Local
+            .from_local_datetime(&local_date.and_hms_opt(5, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+        let local_1000 = Local
+            .from_local_datetime(&local_date.and_hms_opt(10, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let acc = sample_account(Some(100), Some(100));
+        let settings = AppSettings {
+            codex_warmup_enabled: true,
+            codex_warmup_on_reset: false,
+            codex_warmup_daily_time: "06:30".to_owned(),
+            ..AppSettings::default()
+        };
+
+        let before = evaluate_codex_warmup(
+            &acc,
+            &settings,
+            None,
+            WarmupChainContext::primary(),
+            local_0500,
+        );
+        assert!(!before.should_warmup);
+        assert!(before.reason.contains("等待每日定时开窗"));
+
+        let after = evaluate_codex_warmup(
+            &acc,
+            &settings,
+            None,
+            WarmupChainContext::primary(),
+            local_1000,
+        );
+        assert!(!after.should_warmup);
+        assert!(after.reason.contains("已过今日定时窗口"));
     }
 
     #[test]

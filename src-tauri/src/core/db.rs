@@ -353,7 +353,30 @@ impl Database {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(serde_json::from_str(&json)?),
+            Some(json) => {
+                let raw_val: serde_json::Value = serde_json::from_str(&json)?;
+                let mut settings: AppSettings = serde_json::from_value(raw_val.clone())?;
+                // Migrate legacy coupled settings where relay was encoded via `codexWarmupEnabled`
+                // + non-zero `codexWarmupChainThreshold`.
+                let has_relay_field = raw_val.get("codexWarmupRelayEnabled").is_some();
+                let has_scope_field = raw_val.get("codexWarmupScope").is_some();
+                let legacy_nonzero_threshold = settings.codex_warmup_chain_threshold > 0;
+                if !has_relay_field {
+                    settings.codex_warmup_relay_enabled =
+                        settings.codex_warmup_enabled && legacy_nonzero_threshold;
+                }
+                if !has_scope_field {
+                    settings.codex_warmup_scope = if legacy_nonzero_threshold {
+                        "active_only".to_owned()
+                    } else {
+                        "all".to_owned()
+                    };
+                }
+                if settings.codex_warmup_chain_threshold == 0 {
+                    settings.codex_warmup_chain_threshold = 50;
+                }
+                Ok(settings)
+            }
             None => Ok(AppSettings::default()),
         }
     }
@@ -2201,5 +2224,64 @@ mod tests {
         let second = db.get_or_create_gateway_token().unwrap();
         assert!(first.starts_with("sy_gw_"));
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn legacy_warmup_settings_should_migrate_cleanly_to_independent_scope_and_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("settings.sqlite")).unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        // Legacy with stagger threshold 70 -> relay enabled + scope active_only
+        let legacy_stagger = serde_json::json!({
+            "closeToTray": true,
+            "hideAccountsMasked": false,
+            "clipboardClearSeconds": 30,
+            "useOsKeyringForMasterKey": false,
+            "codexWarmupEnabled": true,
+            "codexWarmupOnReset": false,
+            "codexWarmupDailyTime": "06:30",
+            "codexWarmupChainThreshold": 70,
+            "codexWarmupSkipPaidCredits": true,
+            "autoSwitchPolicy": "notify_only",
+            "windowsAutoReopenCodex": false
+        });
+        db.conn
+            .execute(
+                "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('global', ?1, ?2)",
+                params![legacy_stagger.to_string(), now],
+            )
+            .unwrap();
+        let migrated = db.get_settings().unwrap();
+        assert!(migrated.codex_warmup_enabled);
+        assert!(migrated.codex_warmup_relay_enabled);
+        assert_eq!(migrated.codex_warmup_scope, "active_only");
+        assert_eq!(migrated.codex_warmup_chain_threshold, 70);
+
+        // Legacy with simultaneous warmup (threshold 0) -> relay disabled + scope all + default threshold 50
+        let legacy_all = serde_json::json!({
+            "closeToTray": true,
+            "hideAccountsMasked": false,
+            "clipboardClearSeconds": 30,
+            "useOsKeyringForMasterKey": false,
+            "codexWarmupEnabled": true,
+            "codexWarmupOnReset": true,
+            "codexWarmupDailyTime": "",
+            "codexWarmupChainThreshold": 0,
+            "codexWarmupSkipPaidCredits": true,
+            "autoSwitchPolicy": "notify_only",
+            "windowsAutoReopenCodex": false
+        });
+        db.conn
+            .execute(
+                "UPDATE app_settings SET value_json = ?1 WHERE key = 'global'",
+                params![legacy_all.to_string()],
+            )
+            .unwrap();
+        let migrated_all = db.get_settings().unwrap();
+        assert!(migrated_all.codex_warmup_enabled);
+        assert!(!migrated_all.codex_warmup_relay_enabled);
+        assert_eq!(migrated_all.codex_warmup_scope, "all");
+        assert_eq!(migrated_all.codex_warmup_chain_threshold, 50);
     }
 }

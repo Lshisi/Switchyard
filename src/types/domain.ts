@@ -179,6 +179,8 @@ export interface AppSettings {
   codexWarmupEnabled: boolean;
   codexWarmupOnReset: boolean;
   codexWarmupDailyTime: string;
+  codexWarmupScope: "active_only" | "all" | string;
+  codexWarmupRelayEnabled: boolean;
   codexWarmupChainThreshold: number;
   codexWarmupSkipPaidCredits: boolean;
   autoSwitchPolicy: "notify_only" | "reload_appserver" | "next_session" | string;
@@ -303,6 +305,8 @@ export interface WarmupDecision {
 export interface AccountWarmupStatus {
   accountId: string;
   email: string;
+  isActive: boolean;
+  hourlyRemainingPercent: number | null;
   decision: WarmupDecision;
   lastWarmedAt: string | null;
 }

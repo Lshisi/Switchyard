@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Play, RefreshCw } from "lucide-react";
 import { api, maskEmail } from "../lib/api";
 import type {
+  AccountSummary,
   AccountWarmupStatus,
   AppSettings,
   EnvironmentProbe,
@@ -11,17 +12,20 @@ import { SegmentedControl } from "./SegmentedControl";
 interface Props {
   probe: EnvironmentProbe;
   settings: AppSettings;
+  accounts: AccountSummary[];
   masked: boolean;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onUpdate: (patch: Partial<AppSettings>) => void | Promise<void>;
   onAfterWarmup: () => void;
   onNotify: (msg: string) => void;
 }
 
 type WarmupMode = "on_reset" | "daily";
+type WarmupScope = "active_only" | "all";
 
 export function AutomationView({
   probe,
   settings,
+  accounts,
   masked,
   onUpdate,
   onAfterWarmup,
@@ -34,6 +38,24 @@ export function AutomationView({
     !settings.codexWarmupOnReset && Boolean(settings.codexWarmupDailyTime.trim())
       ? "daily"
       : "on_reset";
+  const warmupScope: WarmupScope =
+    settings.codexWarmupScope === "all" ? "all" : "active_only";
+  const relayThreshold =
+    settings.codexWarmupChainThreshold > 0
+      ? settings.codexWarmupChainThreshold
+      : 50;
+  const enabledCodexCount = accounts.filter((a) => a.enabled).length;
+
+  const accountsSignature = useMemo(
+    () =>
+      accounts
+        .map(
+          (a) =>
+            `${a.id}:${a.enabled}:${a.isActive}:${a.requiresReauth}:${a.quota?.hourlyRemainingPercent ?? ""}:${a.quota?.hourlyResetAt ?? ""}:${a.quota?.weeklyRemainingPercent ?? ""}:${a.quota?.collectedAt ?? ""}`,
+        )
+        .join("|"),
+    [accounts],
+  );
 
   const loadStatuses = useCallback(() => {
     api
@@ -44,23 +66,22 @@ export function AutomationView({
 
   useEffect(() => {
     loadStatuses();
-  }, [
-    loadStatuses,
-    settings.codexWarmupEnabled,
-    settings.codexWarmupOnReset,
-    settings.codexWarmupDailyTime,
-    settings.codexWarmupChainThreshold,
-  ]);
+  }, [loadStatuses, accountsSignature]);
+
+  const applySettingPatch = async (patch: Partial<AppSettings>) => {
+    await onUpdate(patch);
+    loadStatuses();
+  };
 
   const handleModeChange = (mode: WarmupMode) => {
     if (mode === "on_reset") {
-      onUpdate({
+      void applySettingPatch({
         codexWarmupOnReset: true,
         codexWarmupDailyTime: "",
         codexWarmupSkipPaidCredits: true,
       });
     } else {
-      onUpdate({
+      void applySettingPatch({
         codexWarmupOnReset: false,
         codexWarmupDailyTime: settings.codexWarmupDailyTime.trim() || "08:30",
         codexWarmupSkipPaidCredits: true,
@@ -74,7 +95,11 @@ export function AutomationView({
       const outcomes = await api.runCodexWarmupNow(accountId);
       const triggered = outcomes.filter((o) => o.triggered);
       if (triggered.length === 0) {
-        onNotify(outcomes[0]?.reason ?? "当前没有需要预热的账号");
+        const summaryReason =
+          outcomes.find((o) => !o.reason.includes("已激活"))?.reason ??
+          outcomes[0]?.reason ??
+          "当前没有需要预热的账号";
+        onNotify(summaryReason);
       } else {
         const first = triggered[0];
         const cleanErr = first.error
@@ -99,7 +124,7 @@ export function AutomationView({
     <div className="space-y-4">
       <div className="space-y-1.5">
         <div className="flex items-center justify-between px-1">
-          <span className="section-label">自动预热（提前点亮 5 小时额度计时）</span>
+          <span className="section-label">定时 / 重置预热（提前点亮 5 小时额度计时）</span>
           <button
             type="button"
             disabled={runningId !== null || statuses.length === 0}
@@ -119,7 +144,7 @@ export function AutomationView({
         <div className="mg-group text-xs">
           <div className="mg-row px-4 py-3 flex items-center justify-between gap-4">
             <div>
-              <div className="text-sm font-medium">启用自动预热</div>
+              <div className="text-sm font-medium">启用定时 / 重置预热</div>
               <div className="mt-0.5" style={{ color: "var(--muted)" }}>
                 发送极小请求提前开启 5h 窗口计时，内置防超额保护，绝不消耗付费额度
               </div>
@@ -128,12 +153,12 @@ export function AutomationView({
               type="button"
               className={`mg-switch ${settings.codexWarmupEnabled ? "on" : ""}`}
               onClick={() =>
-                onUpdate({
+                void applySettingPatch({
                   codexWarmupEnabled: !settings.codexWarmupEnabled,
                   codexWarmupSkipPaidCredits: true,
                 })
               }
-              aria-label="启用自动预热"
+              aria-label="启用定时或重置预热"
             />
           </div>
 
@@ -162,7 +187,9 @@ export function AutomationView({
                       type="time"
                       value={settings.codexWarmupDailyTime || "08:30"}
                       onChange={(e) =>
-                        onUpdate({ codexWarmupDailyTime: e.target.value })
+                        void applySettingPatch({
+                          codexWarmupDailyTime: e.target.value,
+                        })
                       }
                       className="mg-input h-[28px] px-2 font-mono-num"
                     />
@@ -170,31 +197,79 @@ export function AutomationView({
                 </div>
               </div>
 
-              {statuses.length > 1 && (
-                <div className="mg-row px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-medium">多号错峰</div>
-                    <div className="mt-0.5" style={{ color: "var(--muted)" }}>
-                      避免多个账号同时开窗浪费额度
-                    </div>
+              <div className="mg-row px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-medium">作用范围</div>
+                  <div className="mt-0.5" style={{ color: "var(--muted)" }}>
+                    {warmupScope === "active_only"
+                      ? "只对当前活跃主号执行定时/重置预热，备用号不受影响"
+                      : "对所有已启用账号统一执行定时/重置预热"}
                   </div>
-                  <select
-                    value={settings.codexWarmupChainThreshold}
-                    onChange={(e) =>
-                      onUpdate({
-                        codexWarmupChainThreshold: Number(e.target.value),
-                      })
-                    }
-                    className="mg-select"
-                  >
-                    <option value={0}>同时预热（不错峰）</option>
-                    <option value={30}>前号用到 30% 再亮下一个</option>
-                    <option value={50}>前号用到 50% 再亮下一个</option>
-                    <option value={70}>前号用到 70% 再亮下一个</option>
-                  </select>
                 </div>
-              )}
+                <SegmentedControl
+                  value={warmupScope}
+                  onChange={(scope) =>
+                    void applySettingPatch({ codexWarmupScope: scope })
+                  }
+                  options={[
+                    { value: "active_only", label: "仅当前活跃号" },
+                    { value: "all", label: "全部启用账号" },
+                  ]}
+                />
+              </div>
             </>
+          )}
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="px-1 section-label">多号接力预热（独立生效）</div>
+        <div className="mg-group text-xs">
+          <div className="mg-row px-4 py-3 flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-medium">启用多号接力</div>
+              <div className="mt-0.5" style={{ color: "var(--muted)" }}>
+                前号 5h 消耗达阈值时自动预热下一个空闲账号，与定时预热完全独立
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`mg-switch ${settings.codexWarmupRelayEnabled ? "on" : ""}`}
+              onClick={() =>
+                void applySettingPatch({
+                  codexWarmupRelayEnabled: !settings.codexWarmupRelayEnabled,
+                  codexWarmupChainThreshold: relayThreshold,
+                  codexWarmupSkipPaidCredits: true,
+                })
+              }
+              aria-label="启用多号接力预热"
+            />
+          </div>
+
+          {settings.codexWarmupRelayEnabled && (
+            <div className="mg-row px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium">接力阈值</div>
+                <div className="mt-0.5" style={{ color: "var(--muted)" }}>
+                  {enabledCodexCount < 2
+                    ? "当前已启用账号不足 2 个，新增或启用备用号后自动接力"
+                    : "以当前活跃号为链首依次接力；前号周额度耗尽时也会自动接力"}
+                </div>
+              </div>
+              <select
+                value={relayThreshold}
+                onChange={(e) =>
+                  void applySettingPatch({
+                    codexWarmupChainThreshold: Number(e.target.value),
+                  })
+                }
+                className="mg-select"
+              >
+                <option value={30}>前号 5h 已用 30%（剩 70%）时接力</option>
+                <option value={50}>前号 5h 已用 50%（剩 50%）时接力</option>
+                <option value={70}>前号 5h 已用 70%（剩 30%）时接力</option>
+              </select>
+            </div>
           )}
         </div>
       </div>
@@ -205,14 +280,39 @@ export function AutomationView({
           <div className="mg-group text-xs">
             {statuses.map((st) => {
               const cannotManual = st.decision.reason.includes("登录态失效");
+              const rem = st.hourlyRemainingPercent;
+              const used =
+                rem !== null ? Math.min(100, Math.max(0, 100 - rem)) : null;
               return (
                 <div
                   key={st.accountId}
                   className="mg-row px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
-                    <div className="font-medium truncate">
-                      {maskEmail(st.email, masked)}
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-medium truncate">
+                        {maskEmail(st.email, masked)}
+                      </span>
+                      {st.isActive && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded-full shrink-0"
+                          style={{
+                            background: "var(--card-2)",
+                            border: "1px solid var(--line-2)",
+                            color: "var(--fg)",
+                          }}
+                        >
+                          活跃中
+                        </span>
+                      )}
+                      {rem !== null && used !== null && (
+                        <span
+                          className="text-[11px] font-mono-num shrink-0"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          5h 已用 {used}% · 剩 {rem}%
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5" style={{ color: "var(--muted)" }}>
                       {st.decision.reason}

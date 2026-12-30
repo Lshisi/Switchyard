@@ -273,6 +273,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_warmup_scope() -> String {
+    "active_only".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -283,6 +287,10 @@ pub struct AppSettings {
     pub codex_warmup_enabled: bool,
     pub codex_warmup_on_reset: bool,
     pub codex_warmup_daily_time: String,
+    #[serde(default = "default_warmup_scope")]
+    pub codex_warmup_scope: String,
+    #[serde(default)]
+    pub codex_warmup_relay_enabled: bool,
     pub codex_warmup_chain_threshold: u32,
     pub codex_warmup_skip_paid_credits: bool,
     pub auto_switch_policy: String,
@@ -301,6 +309,8 @@ impl Default for AppSettings {
             codex_warmup_enabled: false,
             codex_warmup_on_reset: true,
             codex_warmup_daily_time: "08:30".to_owned(),
+            codex_warmup_scope: default_warmup_scope(),
+            codex_warmup_relay_enabled: false,
             codex_warmup_chain_threshold: 50,
             codex_warmup_skip_paid_credits: true,
             auto_switch_policy: "notify_only".to_owned(),

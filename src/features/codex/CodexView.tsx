@@ -31,7 +31,7 @@ interface Props {
   instances: InstanceProfileSummary[];
   codexActiveProvider: string | null;
   masked: boolean;
-  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void | Promise<void>;
   onCodexActiveProviderChange: (slug: string | null) => void;
   onAccountsChange: (next: AccountSummary[]) => void;
   onProvidersChange: (next: ProviderSummary[]) => void;
@@ -659,6 +659,7 @@ export function CodexView({
         <AutomationView
           probe={probe}
           settings={settings}
+          accounts={codexAccounts}
           masked={masked}
           onUpdate={onUpdateSettings}
           onAfterWarmup={onReloadAll}
