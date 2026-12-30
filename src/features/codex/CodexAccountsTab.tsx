@@ -218,7 +218,7 @@ export function CodexAccountsTab({
                   {acc.requiresReauth || !acc.hasOauthCredential ? (
                     <button
                       type="button"
-                      className="mg-pill ml-0.5"
+                      className={`mg-link-btn ml-0.5 ${acc.requiresReauth ? "mg-link-btn-warn" : ""}`}
                       onClick={() => onOpenOAuth(acc.email)}
                     >
                       {acc.requiresReauth ? "重新授权" : "官方授权"}
@@ -227,7 +227,7 @@ export function CodexAccountsTab({
                     <button
                       type="button"
                       disabled={isSwitching || !acc.enabled}
-                      className={`mg-pill ml-0.5 ${acc.isActive ? "mg-pill-primary" : ""}`}
+                      className={`mg-link-btn ml-0.5 ${acc.isActive ? "mg-link-btn-active" : ""}`}
                       onClick={() => onSwitchAccount(acc)}
                     >
                       {isSwitching

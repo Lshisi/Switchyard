@@ -206,10 +206,67 @@ CREATE TABLE IF NOT EXISTS codex_thread_migrations (
     rollout_path TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS library_mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    transport TEXT NOT NULL,
+    command TEXT,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    url TEXT,
+    secret_ref TEXT,
+    has_secrets INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    agents_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT,
+    startup_timeout_sec INTEGER,
+    tool_timeout_sec INTEGER,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS library_skills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT,
+    source_type TEXT NOT NULL,
+    source_url TEXT,
+    source_ref TEXT,
+    source_subpath TEXT,
+    storage_path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    agents_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS library_projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL UNIQUE,
+    mcp_bindings_json TEXT NOT NULL DEFAULT '{}',
+    skill_bindings_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS library_applied (
+    scope_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    item_name TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    install_mode TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(scope_key, kind, target_path, item_name)
+);
 "#;
 
 pub struct Database {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Database {

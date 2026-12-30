@@ -3,6 +3,7 @@ pub mod browser;
 pub mod db;
 pub mod importer;
 pub mod lan_sync;
+pub mod library;
 pub mod probe;
 pub mod scheduler;
 pub mod totp;

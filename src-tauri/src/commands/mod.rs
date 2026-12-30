@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod antigravity_cli;
 pub mod instances;
 pub mod lan_sync;
+pub mod library;
 pub mod models;
 pub mod oauth;
 pub mod pelican;

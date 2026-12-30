@@ -15,12 +15,18 @@ import type {
   CreateInstanceRequest,
   CreateModelRequest,
   CreateProviderRequest,
+  DiscoveredAgentMcp,
+  DiscoveredAgentSkill,
   EnvironmentProbe,
   ImportCommitResult,
   ImportPreview,
   InstanceProfileSummary,
   LanSyncApplyReport,
   LanSyncStatus,
+  LibraryMutationResult,
+  LibraryOverview,
+  McpHealthResult,
+  McpServerDetail,
   ModelCatalogEntry,
   OperationLogEntry,
   PairedPeerSummary,
@@ -29,7 +35,9 @@ import type {
   PreparedOAuthFlow,
   ProviderSummary,
   SaveAccountNotesRequest,
+  SaveMcpServerRequest,
   SaveProviderResult,
+  SkillImportPreview,
   SwitchAccountResult,
   SyncProviderModelsResult,
   TotpCodeResult,
@@ -202,8 +210,16 @@ export const api = {
     invoke<string>("suggest_import_dir", { source }),
   previewExternalImport: (source: "magpie" | "cockpit_tools", sourceDir: string) =>
     invoke<ImportPreview>("preview_external_import", { source, sourceDir }),
-  commitExternalImport: (source: "magpie" | "cockpit_tools", sourceDir: string) =>
-    invoke<ImportCommitResult>("commit_external_import", { source, sourceDir }),
+  commitExternalImport: (
+    source: "magpie" | "cockpit_tools",
+    sourceDir: string,
+    selectedKeys?: string[] | null,
+  ) =>
+    invoke<ImportCommitResult>("commit_external_import", {
+      source,
+      sourceDir,
+      selectedKeys: selectedKeys ?? null,
+    }),
 
   getLanSyncStatus: () => invoke<LanSyncStatus>("get_lan_sync_status"),
   toggleLanSyncServer: (enable: boolean, port?: number) =>
@@ -254,6 +270,103 @@ export const api = {
     invoke<AgyCliStatus>("get_agy_cli_status", { force }),
   startAgyCliInstall: () => invoke<AgyCliStatus>("start_agy_cli_install"),
   cancelAgyCliInstall: () => invoke<AgyCliStatus>("cancel_agy_cli_install"),
+
+  getLibraryOverview: () => invoke<LibraryOverview>("get_library_overview"),
+  getMcpServerDetail: (serverId: string) =>
+    invoke<McpServerDetail>("get_mcp_server_detail", { serverId }),
+  parseMcpJson: (raw: string) =>
+    invoke<SaveMcpServerRequest[]>("parse_mcp_json", { raw }),
+  saveMcpServer: (req: SaveMcpServerRequest) =>
+    invoke<LibraryMutationResult>("save_mcp_server", { req }),
+  toggleMcpServerEnabled: (serverId: string, enabled: boolean) =>
+    invoke<LibraryMutationResult>("toggle_mcp_server_enabled", {
+      serverId,
+      enabled,
+    }),
+  setMcpServerAgents: (serverId: string, agents: string[]) =>
+    invoke<LibraryMutationResult>("set_mcp_server_agents", {
+      serverId,
+      agents,
+    }),
+  deleteMcpServer: (serverId: string) =>
+    invoke<LibraryMutationResult>("delete_mcp_server", { serverId }),
+  scanAgentMcpServers: () =>
+    invoke<DiscoveredAgentMcp[]>("scan_agent_mcp_servers"),
+  adoptAgentMcpServers: (names: string[]) =>
+    invoke<LibraryMutationResult>("adopt_agent_mcp_servers", { names }),
+  checkMcpServerHealth: (serverId: string) =>
+    invoke<McpHealthResult>("check_mcp_server_health", { serverId }),
+  checkAllMcpServersHealth: (onlyEnabled = true) =>
+    invoke<McpHealthResult[]>("check_all_mcp_servers_health", { onlyEnabled }),
+
+  scanAgentSkills: () => invoke<DiscoveredAgentSkill[]>("scan_agent_skills"),
+  adoptAgentSkills: (names: string[]) =>
+    invoke<LibraryMutationResult>("adopt_agent_skills", { names }),
+  previewLocalSkillSource: (dirPath: string) =>
+    invoke<SkillImportPreview>("preview_local_skill_source", { dirPath }),
+  importSkillsFromLocal: (
+    dirPath: string,
+    selectedRelPaths: string[],
+    agents: string[],
+  ) =>
+    invoke<LibraryMutationResult>("import_skills_from_local", {
+      dirPath,
+      selectedRelPaths,
+      agents,
+    }),
+  previewGithubSkillSource: (url: string) =>
+    invoke<SkillImportPreview>("preview_github_skill_source", { url }),
+  importSkillsFromGithub: (
+    url: string,
+    selectedRelPaths: string[],
+    agents: string[],
+  ) =>
+    invoke<LibraryMutationResult>("import_skills_from_github", {
+      url,
+      selectedRelPaths,
+      agents,
+    }),
+  toggleSkillEnabled: (skillId: string, enabled: boolean) =>
+    invoke<LibraryMutationResult>("toggle_skill_enabled", { skillId, enabled }),
+  setSkillAgents: (skillId: string, agents: string[]) =>
+    invoke<LibraryMutationResult>("set_skill_agents", { skillId, agents }),
+  updateSkillNote: (skillId: string, note: string | null) =>
+    invoke<LibraryOverview>("update_skill_note", { skillId, note }),
+  deleteSkill: (skillId: string) =>
+    invoke<LibraryMutationResult>("delete_skill", { skillId }),
+
+  addLibraryProject: (rootPath: string, name?: string | null) =>
+    invoke<LibraryOverview>("add_library_project", {
+      rootPath,
+      name: name ?? null,
+    }),
+  removeLibraryProject: (projectId: string) =>
+    invoke<LibraryMutationResult>("remove_library_project", { projectId }),
+  setProjectMcpBinding: (
+    projectId: string,
+    serverId: string,
+    agents: string[],
+  ) =>
+    invoke<LibraryMutationResult>("set_project_mcp_binding", {
+      projectId,
+      serverId,
+      agents,
+    }),
+  setProjectSkillBinding: (
+    projectId: string,
+    skillId: string,
+    agents: string[],
+  ) =>
+    invoke<LibraryMutationResult>("set_project_skill_binding", {
+      projectId,
+      skillId,
+      agents,
+    }),
+  syncLibraryAll: () => invoke<LibraryMutationResult>("sync_library_all"),
+  openPathInFileManager: (path?: string | null) =>
+    invoke<void>("open_path_in_file_manager", { path: path ?? null }),
+  pickDirectory: (title?: string | null) =>
+    invoke<string | null>("pick_directory", { title: title ?? null }),
 
   openExternalUrl: async (url: string) => {
     await openUrl(url);

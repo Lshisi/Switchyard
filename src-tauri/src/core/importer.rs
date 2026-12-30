@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,10 @@ use crate::adapters::codex::auth_store::{
     extract_credential_blob, CodexAuthFile, CodexCredentialBlob, CODEX_VAULT_CREDENTIAL_KIND,
 };
 use crate::core::db::Database;
+use crate::core::library::agents::normalize_agent_ids;
+use crate::core::library::skills::{find_skill_md, store_skill_in_library};
+use crate::core::library::store::CreateSkillRecord;
+use crate::core::library::{validate_resource_name, SaveMcpServerRequest};
 use crate::core::vault::LocalVault;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -25,12 +29,33 @@ use crate::models::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreviewItem {
+    pub item_key: String,
     pub kind: String,
     pub platform: String,
     pub name: String,
     pub action: String, // "add" | "update" | "skip" | "unreadable"
     pub detail: String,
     pub has_sensitive: bool,
+}
+
+fn provider_import_key(name: &str) -> String {
+    format!("provider:{}", name.trim().to_ascii_lowercase())
+}
+
+fn account_import_key(platform: PlatformKind, email: &str) -> String {
+    format!(
+        "account:{}:{}",
+        platform.as_str(),
+        email.trim().to_ascii_lowercase()
+    )
+}
+
+fn mcp_import_key(name: &str) -> String {
+    format!("mcp:{}", name.trim().to_ascii_lowercase())
+}
+
+fn skill_import_key(name: &str) -> String {
+    format!("skill:{}", name.trim().to_ascii_lowercase())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,8 +76,38 @@ pub struct ImportCommitResult {
     pub imported_accounts: usize,
     pub imported_providers: usize,
     pub imported_models: usize,
+    pub imported_mcp_servers: usize,
+    pub imported_skills: usize,
     pub skipped: usize,
     pub unreadable: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedMcpImport {
+    name: String,
+    transport: String,
+    command: Option<String>,
+    args: Vec<String>,
+    url: Option<String>,
+    env: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    enabled: bool,
+    agents: Vec<String>,
+    note: Option<String>,
+    startup_timeout_sec: Option<i64>,
+    tool_timeout_sec: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSkillImport {
+    name: String,
+    source_dir: PathBuf,
+    source_url: Option<String>,
+    source_ref: Option<String>,
+    source_subpath: Option<String>,
+    enabled: bool,
+    agents: Vec<String>,
+    note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +137,8 @@ struct ParsedAccountImport {
 struct ParsedBundle {
     providers: Vec<ParsedProviderImport>,
     accounts: Vec<ParsedAccountImport>,
+    mcp_servers: Vec<ParsedMcpImport>,
+    skills: Vec<ParsedSkillImport>,
     unreadable: Vec<(String, String)>,
 }
 
@@ -141,6 +198,8 @@ pub fn preview_import(db: &Database, source: &str, source_dir: &Path) -> AppResu
 
     let existing_accounts = db.list_accounts()?;
     let existing_providers = db.list_providers()?;
+    let existing_mcps = db.list_library_mcp_records()?;
+    let existing_skills = db.list_library_skills()?;
 
     let mut items = Vec::new();
     let mut add_count = 0;
@@ -160,6 +219,7 @@ pub fn preview_import(db: &Database, source: &str, source_dir: &Path) -> AppResu
             "add"
         };
         items.push(ImportPreviewItem {
+            item_key: provider_import_key(&prv.name),
             kind: "provider".to_owned(),
             platform: "codex".to_owned(),
             name: prv.name.clone(),
@@ -219,6 +279,7 @@ pub fn preview_import(db: &Database, source: &str, source_dir: &Path) -> AppResu
         }
 
         items.push(ImportPreviewItem {
+            item_key: account_import_key(acc.platform, &acc.email),
             kind: "account".to_owned(),
             platform: acc.platform.as_str().to_owned(),
             name: acc.email.clone(),
@@ -228,9 +289,70 @@ pub fn preview_import(db: &Database, source: &str, source_dir: &Path) -> AppResu
         });
     }
 
-    for (name, reason) in &bundle.unreadable {
+    for mcp in &bundle.mcp_servers {
+        let exists = existing_mcps
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&mcp.name));
+        let action = if exists {
+            skip_count += 1;
+            "skip"
+        } else {
+            add_count += 1;
+            "add"
+        };
+        let endpoint = if mcp.transport == "stdio" {
+            let cmd = mcp.command.as_deref().unwrap_or("");
+            if mcp.args.is_empty() {
+                cmd.to_owned()
+            } else {
+                format!("{cmd} {}", mcp.args.join(" "))
+            }
+        } else {
+            mcp.url.clone().unwrap_or_default()
+        };
+        let has_sensitive = !mcp.env.is_empty() || !mcp.headers.is_empty();
+        items.push(ImportPreviewItem {
+            item_key: mcp_import_key(&mcp.name),
+            kind: "mcp".to_owned(),
+            platform: "library".to_owned(),
+            name: mcp.name.clone(),
+            action: action.to_owned(),
+            detail: format!(
+                "{} · {}{}",
+                mcp.transport.to_uppercase(),
+                endpoint,
+                if has_sensitive { " · 含环境变量/请求头" } else { "" }
+            ),
+            has_sensitive,
+        });
+    }
+
+    for skill in &bundle.skills {
+        let exists = existing_skills
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&skill.name));
+        let action = if exists {
+            skip_count += 1;
+            "skip"
+        } else {
+            add_count += 1;
+            "add"
+        };
+        items.push(ImportPreviewItem {
+            item_key: skill_import_key(&skill.name),
+            kind: "skill".to_owned(),
+            platform: "library".to_owned(),
+            name: skill.name.clone(),
+            action: action.to_owned(),
+            detail: format!("技能目录 · 绑定 {} 个 Agent", skill.agents.len()),
+            has_sensitive: false,
+        });
+    }
+
+    for (idx, (name, reason)) in bundle.unreadable.iter().enumerate() {
         unreadable_count += 1;
         items.push(ImportPreviewItem {
+            item_key: format!("unreadable:{idx}:{name}"),
             kind: "unreadable".to_owned(),
             platform: source.to_owned(),
             name: name.clone(),
@@ -251,13 +373,20 @@ pub fn preview_import(db: &Database, source: &str, source_dir: &Path) -> AppResu
     })
 }
 
-/// Executes a user-confirmed deduplicated import into SQLite & AES-256-GCM LocalVault.
+/// Executes a user-confirmed deduplicated import into SQLite, LocalVault, and managed library storage.
+/// When `selected_keys` is `Some`, only items matching those preview `item_key` values are imported.
 pub fn commit_import(
     db: &Database,
     vault: &LocalVault,
+    app_data_dir: &Path,
     source: &str,
     source_dir: &Path,
+    selected_keys: Option<&HashSet<String>>,
 ) -> AppResult<ImportCommitResult> {
+    let is_selected = |key: &str| match selected_keys {
+        None => true,
+        Some(set) => set.contains(key),
+    };
     let bundle = match source {
         "magpie" => scan_magpie_dir(source_dir)?,
         "cockpit_tools" => scan_cockpit_dir(source_dir)?,
@@ -266,13 +395,20 @@ pub fn commit_import(
 
     let existing_accounts = db.list_accounts()?;
     let existing_providers = db.list_providers()?;
+    let existing_mcps = db.list_library_mcp_records()?;
+    let existing_skills = db.list_library_skills()?;
 
     let mut imported_providers = 0;
     let mut imported_models = 0;
     let mut imported_accounts = 0;
+    let mut imported_mcp_servers = 0;
+    let mut imported_skills = 0;
     let mut skipped = 0;
 
     for prv in bundle.providers {
+        if !is_selected(&provider_import_key(&prv.name)) {
+            continue;
+        }
         if existing_providers
             .iter()
             .any(|p| p.name.eq_ignore_ascii_case(&prv.name))
@@ -314,6 +450,9 @@ pub fn commit_import(
     }
 
     for acc in bundle.accounts {
+        if !is_selected(&account_import_key(acc.platform, &acc.email)) {
+            continue;
+        }
         let canonical = acc.email.trim().to_ascii_lowercase();
         let existing = existing_accounts
             .iter()
@@ -399,10 +538,74 @@ pub fn commit_import(
         }
     }
 
+    for mcp in bundle.mcp_servers {
+        if !is_selected(&mcp_import_key(&mcp.name)) {
+            continue;
+        }
+        if existing_mcps
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&mcp.name))
+        {
+            skipped += 1;
+            continue;
+        }
+        let req = SaveMcpServerRequest {
+            id: None,
+            name: mcp.name,
+            transport: mcp.transport,
+            command: mcp.command,
+            args: mcp.args,
+            url: mcp.url,
+            env: mcp.env,
+            headers: mcp.headers,
+            enabled: mcp.enabled,
+            agents: mcp.agents,
+            note: mcp.note,
+            startup_timeout_sec: mcp.startup_timeout_sec,
+            tool_timeout_sec: mcp.tool_timeout_sec,
+        };
+        if db.save_library_mcp_server(vault, &req).is_ok() {
+            imported_mcp_servers += 1;
+        }
+    }
+
+    for skill in bundle.skills {
+        if !is_selected(&skill_import_key(&skill.name)) {
+            continue;
+        }
+        if existing_skills
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&skill.name))
+        {
+            skipped += 1;
+            continue;
+        }
+        if let Ok((dest, hash, meta)) =
+            store_skill_in_library(app_data_dir, &skill.name, &skill.source_dir)
+        {
+            let _ = db.upsert_library_skill(&CreateSkillRecord {
+                name: &skill.name,
+                description: meta.description.as_deref(),
+                source_type: "magpie",
+                source_url: skill.source_url.as_deref(),
+                source_ref: skill.source_ref.as_deref(),
+                source_subpath: skill.source_subpath.as_deref(),
+                storage_path: &dest.display().to_string(),
+                content_hash: &hash,
+                enabled: skill.enabled,
+                agents: &skill.agents,
+                note: skill.note.as_deref(),
+            });
+            imported_skills += 1;
+        }
+    }
+
     Ok(ImportCommitResult {
         imported_accounts,
         imported_providers,
         imported_models,
+        imported_mcp_servers,
+        imported_skills,
         skipped,
         unreadable: bundle.unreadable.len(),
     })
@@ -410,10 +613,15 @@ pub fn commit_import(
 
 fn scan_magpie_dir(dir: &Path) -> AppResult<ParsedBundle> {
     let mut bundle = ParsedBundle::default();
+    let base_dir = if dir.is_file() {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
     let files = if dir.is_file() {
         vec![dir.to_path_buf()]
     } else {
-        collect_named_files(dir, &["providers.json", "logins.json"])
+        collect_named_files(dir, &["providers.json", "logins.json", "library.json"])
     };
 
     for path in files {
@@ -436,9 +644,168 @@ fn scan_magpie_dir(dir: &Path) -> AppResult<ParsedBundle> {
 
         // 2. Parse Magpie official Codex logins (`logins.json`)
         parse_magpie_logins(&val, &mut bundle);
+
+        // 3. Parse Magpie Resource Library (`library.json`: MCP servers & Skills)
+        parse_magpie_library(&val, base_dir, &mut bundle);
     }
 
     Ok(bundle)
+}
+
+fn parse_magpie_library(val: &Value, base_dir: &Path, bundle: &mut ParsedBundle) {
+    if let Some(mcps) = val.get("mcp").and_then(Value::as_array) {
+        for entry in mcps {
+            // Skip Magpie gateway-only virtual servers (plugin tools / remote magpie bridge).
+            if str_field(entry, &["plugin", "bridge"]).is_some() {
+                continue;
+            }
+            let Some(raw_name) = str_field(entry, &["name"]) else {
+                continue;
+            };
+            let Ok(name) = validate_resource_name("MCP 服务器", &raw_name) else {
+                continue;
+            };
+            if bundle
+                .mcp_servers
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let transport = str_field(entry, &["transport"])
+                .unwrap_or_else(|| {
+                    if str_field(entry, &["url"]).is_some() {
+                        "http".to_owned()
+                    } else {
+                        "stdio".to_owned()
+                    }
+                })
+                .to_ascii_lowercase();
+            let command = str_field(entry, &["command"]);
+            let url = str_field(entry, &["url"]);
+            if transport == "stdio" && command.is_none() {
+                continue;
+            }
+            if (transport == "http" || transport == "sse") && url.is_none() {
+                continue;
+            }
+            let args: Vec<String> = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let read_str_map = |key: &str| -> BTreeMap<String, String> {
+                let mut m = BTreeMap::new();
+                if let Some(obj) = entry.get(key).and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            m.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                m
+            };
+            let hidden = entry
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_agents: Vec<String> = entry
+                .get("agents")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .or_else(|| entry.get("paused").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            bundle.mcp_servers.push(ParsedMcpImport {
+                name,
+                transport,
+                command,
+                args,
+                url,
+                env: read_str_map("env"),
+                headers: read_str_map("headers"),
+                enabled: !hidden,
+                agents: normalize_agent_ids(&raw_agents),
+                note: str_field(entry, &["note"]),
+                startup_timeout_sec: entry.get("startupTimeout").and_then(Value::as_i64),
+                tool_timeout_sec: entry.get("callTimeout").and_then(Value::as_i64),
+            });
+        }
+    }
+
+    if let Some(skills) = val.get("skills").and_then(Value::as_array) {
+        for entry in skills {
+            let Some(raw_name) = str_field(entry, &["name"]) else {
+                continue;
+            };
+            let Ok(name) = validate_resource_name("技能", &raw_name) else {
+                continue;
+            };
+            if bundle
+                .skills
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let src_obj = entry.get("source");
+            let linked_path = src_obj
+                .and_then(|s| str_field(s, &["path", "dir"]))
+                .map(PathBuf::from);
+            let candidates = [
+                base_dir.join("library").join("skills").join(&name),
+                base_dir.join("skills").join(&name),
+            ];
+            let found_dir = candidates
+                .into_iter()
+                .chain(linked_path)
+                .find(|p| p.is_dir() && find_skill_md(p).is_some());
+            let Some(source_dir) = found_dir else {
+                bundle.unreadable.push((
+                    format!("skill:{name}"),
+                    "在 Magpie 目录中未找到该技能的本地文件夹".to_owned(),
+                ));
+                continue;
+            };
+
+            let raw_agents: Vec<String> = entry
+                .get("agents")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let off_here = entry
+                .get("offHere")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let source_url = src_obj.and_then(|s| str_field(s, &["repo", "url", "git"]));
+            let source_ref = src_obj.and_then(|s| str_field(s, &["ref", "branch"]));
+            let source_subpath = src_obj.and_then(|s| str_field(s, &["subpath", "subdir"]));
+
+            bundle.skills.push(ParsedSkillImport {
+                name,
+                source_dir,
+                source_url,
+                source_ref,
+                source_subpath,
+                enabled: !off_here,
+                agents: normalize_agent_ids(&raw_agents),
+                note: str_field(entry, &["note"]),
+            });
+        }
+    }
 }
 
 fn parse_magpie_providers(val: &Value, bundle: &mut ParsedBundle) {
@@ -1100,7 +1467,7 @@ mod tests {
         let preview1 = preview_import(&db, "magpie", &src).unwrap();
         assert_eq!(preview1.add_count, 2);
 
-        let res1 = commit_import(&db, &vault, "magpie", &src).unwrap();
+        let res1 = commit_import(&db, &vault, dir.path(), "magpie", &src, None).unwrap();
         assert_eq!(res1.imported_providers, 1);
         assert_eq!(res1.imported_models, 2);
         assert_eq!(res1.imported_accounts, 1);
@@ -1113,6 +1480,85 @@ mod tests {
         let preview2 = preview_import(&db, "magpie", &src).unwrap();
         assert_eq!(preview2.add_count, 0);
         assert_eq!(preview2.skip_count, 2);
+    }
+
+    #[test]
+    fn magpie_import_should_import_library_mcp_servers_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db.sqlite")).unwrap();
+        let vault = LocalVault::open(dir.path(), false).unwrap();
+
+        let src = dir.path().join("magpie");
+        let skill_dir = src.join("library").join("skills").join("rust-helper");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rust-helper\ndescription: Idiomatic Rust\n---\n# Body\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("library.json"),
+            r#"{
+                "mcp": [
+                    {
+                        "name": "dbx",
+                        "transport": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "@dbx-app/mcp-server"],
+                        "env": {"TOKEN": "secret"},
+                        "agents": ["codex", "agy", "opencode"],
+                        "note": "DB tool"
+                    },
+                    {
+                        "name": "virtual-plugin",
+                        "transport": "http",
+                        "url": "http://127.0.0.1:9999/mcp",
+                        "plugin": "some-plugin"
+                    }
+                ],
+                "skills": [
+                    {
+                        "name": "rust-helper",
+                        "agents": ["codex", "antigravity"],
+                        "note": "From Magpie"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let preview = preview_import(&db, "magpie", &src).unwrap();
+        assert_eq!(preview.add_count, 2);
+
+        // Selective import of ONLY the skill should skip the MCP server.
+        let skill_key = preview
+            .items
+            .iter()
+            .find(|i| i.kind == "skill")
+            .unwrap()
+            .item_key
+            .clone();
+        let mut only_skill = HashSet::new();
+        only_skill.insert(skill_key);
+        let res_partial =
+            commit_import(&db, &vault, dir.path(), "magpie", &src, Some(&only_skill)).unwrap();
+        assert_eq!(res_partial.imported_mcp_servers, 0);
+        assert_eq!(res_partial.imported_skills, 1);
+
+        let res = commit_import(&db, &vault, dir.path(), "magpie", &src, None).unwrap();
+        assert_eq!(res.imported_mcp_servers, 1);
+        assert_eq!(res.imported_skills, 0);
+
+        let mcps = db.list_library_mcp_summaries(&vault).unwrap();
+        assert_eq!(mcps.len(), 1);
+        assert_eq!(mcps[0].name, "dbx");
+        assert_eq!(mcps[0].agents, vec!["codex", "antigravity"]);
+        assert!(mcps[0].has_secrets);
+
+        let skills = db.list_library_skills().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "rust-helper");
+        assert_eq!(skills[0].agents, vec!["codex", "antigravity"]);
     }
 
     #[test]
@@ -1148,7 +1594,7 @@ mod tests {
         assert_eq!(preview.add_count, 2);
         assert_eq!(preview.unreadable_count, 1);
 
-        let commit = commit_import(&db, &vault, "cockpit_tools", &src).unwrap();
+        let commit = commit_import(&db, &vault, dir.path(), "cockpit_tools", &src, None).unwrap();
         assert_eq!(commit.imported_providers, 1);
         assert_eq!(commit.imported_models, 3);
         assert_eq!(commit.imported_accounts, 1);
@@ -1191,7 +1637,7 @@ mod tests {
         assert_eq!(preview.add_count, 1);
         assert_eq!(preview.unreadable_count, 0);
 
-        let commit = commit_import(&db, &vault, "cockpit_tools", &src).unwrap();
+        let commit = commit_import(&db, &vault, dir.path(), "cockpit_tools", &src, None).unwrap();
         assert_eq!(commit.imported_accounts, 1);
 
         let accounts = db.list_accounts().unwrap();

@@ -12,6 +12,7 @@ src/
 ├── features/
 │   ├── codex/               # Codex accounts, relay providers, model catalog, isolated instances
 │   ├── antigravity/         # Antigravity accounts, agy CLI install banner/settings
+│   ├── library/             # Resource Library: multi-agent MCP servers & Skills management
 │   ├── oauth/               # Dual-platform OAuth login modal
 │   └── settings/            # General, LAN sync, backups, external import, logs
 ├── lib/                     # Typed Tauri invoke wrapper (`api.ts`), formatting helpers
@@ -30,7 +31,8 @@ src-tauri/src/
 │   ├── scheduler.rs         # Magpie-style staggered auto-refresh + 30s anti-rate-limit cooldown
 │   ├── warmup.rs            # Scheduled Codex 5h window warmup with balance/paid-credit guard
 │   ├── usage.rs             # Zero-proxy incremental local log scanner with mtime cache
-│   ├── importer.rs          # Magpie & Cockpit Tools preview/commit migration
+│   ├── importer.rs          # Magpie (incl. library.json) & Cockpit Tools preview/commit migration
+│   ├── library/             # Resource Library (MCP sync/health-check, Skills store/importers, project bindings)
 │   ├── lan_sync/            # E2E encrypted 6-digit LAN pairing & tiered sync (TUN/proxy bypass)
 │   └── updater/             # GitHub Releases check, SHA-256 verify, macOS/Windows in-place update
 └── tray/                    # System tray menu, tooltip, macOS NSPanel & Windows/Linux popover
@@ -54,6 +56,11 @@ src-tauri/src/
 5. **LAN Sync Network Hygiene (`core/lan_sync/`)**:
    - Enumerating local LAN IPs must filter out virtual/TUN fake IPs (e.g. Clash `198.18.0.0/15`).
    - LAN sync HTTP clients must explicitly bypass system HTTP/SOCKS proxies (`no_proxy()`).
+6. **Resource Library Native-Direct & Ownership Policy (`core/library/`)**:
+   - MCP servers and Skills sync strictly via native agent config files (never routing official clients through a local MCP proxy): Codex TOML (`~/.codex/config.toml`), Antigravity JSON (`~/.gemini/config/mcp_config.json`, remote `serverUrl`), and optional detected Claude Code / Cursor / Gemini CLI configs.
+   - Sensitive MCP `env` / `headers` are sealed in `LocalVault` (AES-256-GCM) rather than stored plaintext in SQLite.
+   - Every external MCP config mutation passes through `core::atomic_config` with pre-write backup snapshots; ownership is tracked in `library_applied` so user-managed entries are never overwritten or removed.
+   - Because Antigravity (`agy` / Desktop) rejects reading `SKILL.md` through symlinks, Antigravity (and shared project `.agents/skills` when Antigravity is bound) always receives hash-verified real directory copies marked with `.switchyard-skill.json`.
 
 ## IPC & State Conventions
 

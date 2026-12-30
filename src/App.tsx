@@ -12,11 +12,12 @@ import type {
 import { SegmentedControl } from "./components/SegmentedControl";
 import { CodexView } from "./features/codex/CodexView";
 import { AntigravityView } from "./features/antigravity/AntigravityView";
+import { LibraryView } from "./features/library/LibraryView";
 import { UsageView } from "./components/UsageView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { AccountNotesModal } from "./components/AccountNotesModal";
 
-type MainView = "codex" | "antigravity" | "usage" | "settings";
+type MainView = "codex" | "antigravity" | "library" | "usage" | "settings";
 type WinControlKind = "minimize" | "maximize" | "close";
 
 export default function App() {
@@ -25,6 +26,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
+  const [libraryRefreshTick, setLibraryRefreshTick] = useState(0);
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(
@@ -304,6 +306,7 @@ export default function App() {
             options={[
               { value: "codex", label: "Codex" },
               { value: "antigravity", label: "Antigravity" },
+              { value: "library", label: "资源库" },
               { value: "usage", label: "用量" },
               { value: "settings", label: "设置" },
             ]}
@@ -342,11 +345,22 @@ export default function App() {
             <button
               type="button"
               className="mg-icon-btn"
-              title={view === "usage" ? "刷新用量统计" : "刷新额度"}
+              title={
+                view === "usage"
+                  ? "刷新用量统计"
+                  : view === "library"
+                    ? "刷新资源库与 Agent 扫描"
+                    : "刷新额度"
+              }
               onClick={async () => {
                 if (view === "usage") {
                   setUsageRefreshTick((n) => n + 1);
                   notify("已刷新本地用量统计");
+                  return;
+                }
+                if (view === "library") {
+                  setLibraryRefreshTick((n) => n + 1);
+                  notify("已刷新资源库状态");
                   return;
                 }
                 setRefreshing(true);
@@ -562,6 +576,14 @@ export default function App() {
                   void loadAll(false);
                 }}
                 onOpenNotes={setEditingAccount}
+                onNotify={notify}
+              />
+            )}
+
+            {view === "library" && (
+              <LibraryView
+                refreshTick={libraryRefreshTick}
+                onRefreshLogs={refreshLogs}
                 onNotify={notify}
               />
             )}

@@ -480,7 +480,7 @@ export function CodexView({
               className="mg-pill"
               onClick={handleDiscoverLocal}
             >
-              <Download size={13} />
+              <Download size={12} />
               {discovering ? "导入中…" : "导入本机"}
             </button>
             <button
@@ -488,7 +488,7 @@ export function CodexView({
               className="mg-pill"
               onClick={() => setOauthModal({ open: true, expectedEmail: null })}
             >
-              <LogIn size={13} />
+              <LogIn size={12} />
               官方登录
             </button>
           </div>
@@ -515,7 +515,7 @@ export function CodexView({
               className="mg-pill"
               onClick={openAddProviderModal}
             >
-              <Plus size={14} />
+              <Plus size={12} />
               添加中转站
             </button>
           </div>
@@ -530,7 +530,7 @@ export function CodexView({
                 : openCreateInstanceForm()
             }
           >
-            <Plus size={14} />
+            <Plus size={12} />
             新建实例
           </button>
         )}

@@ -210,7 +210,7 @@ export function AntigravityView({
             className="mg-pill"
             onClick={handleDiscoverLocal}
           >
-            <Download size={13} />
+            <Download size={12} />
             {discovering ? "导入中…" : "导入本机"}
           </button>
           <button
@@ -218,7 +218,7 @@ export function AntigravityView({
             className="mg-pill"
             onClick={() => setOauthModal({ open: true, expectedEmail: null })}
           >
-            <LogIn size={13} />
+            <LogIn size={12} />
             官方登录
           </button>
         </div>

@@ -317,6 +317,7 @@ export interface WarmupRunOutcome {
 }
 
 export interface ImportPreviewItem {
+  itemKey: string;
   kind: string;
   platform: string;
   name: string;
@@ -339,6 +340,8 @@ export interface ImportCommitResult {
   importedAccounts: number;
   importedProviders: number;
   importedModels: number;
+  importedMcpServers?: number;
+  importedSkills?: number;
   skipped: number;
   unreadable: number;
 }
@@ -513,6 +516,162 @@ export interface CodexOAuthFinishedEvent {
   ok: boolean;
   email: string | null;
   error: string | null;
+}
+
+export interface LibraryAgentInfo {
+  id: string;
+  name: string;
+  shortLabel: string;
+  primary: boolean;
+  detected: boolean;
+  supportsSse: boolean;
+  requiresSkillCopy: boolean;
+  mcpPath: string;
+  skillsDir: string;
+  projectMcpRel: string;
+  projectSkillsRel: string;
+}
+
+export interface McpServerSummary {
+  id: string;
+  name: string;
+  transport: "stdio" | "http" | "sse" | string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  envKeys: string[];
+  headerKeys: string[];
+  hasSecrets: boolean;
+  enabled: boolean;
+  agents: string[];
+  note: string | null;
+  startupTimeoutSec: number | null;
+  toolTimeoutSec: number | null;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface McpServerDetail {
+  summary: McpServerSummary;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+}
+
+export interface SaveMcpServerRequest {
+  id?: string | null;
+  name: string;
+  transport: "stdio" | "http" | "sse" | string;
+  command?: string | null;
+  args: string[];
+  url?: string | null;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  enabled: boolean;
+  agents: string[];
+  note?: string | null;
+  startupTimeoutSec?: number | null;
+  toolTimeoutSec?: number | null;
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string | null;
+}
+
+export interface McpHealthResult {
+  serverId: string;
+  serverName: string;
+  state: "ok" | "auth" | "error" | string;
+  toolsCount: number;
+  tools: McpToolInfo[];
+  why: string | null;
+  detail: string | null;
+  latencyMs: number;
+  checkedAt: string;
+}
+
+export interface DiscoveredAgentMcp {
+  name: string;
+  transport: string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  envKeys: string[];
+  headerKeys: string[];
+  foundInAgents: string[];
+  sourcePaths: string[];
+  alreadyInLibrary: boolean;
+}
+
+export interface SkillSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  sourceType: "local" | "github" | "adopted" | "magpie" | string;
+  sourceUrl: string | null;
+  sourceRef: string | null;
+  sourceSubpath: string | null;
+  storagePath: string;
+  contentHash: string;
+  enabled: boolean;
+  agents: string[];
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DiscoveredAgentSkill {
+  name: string;
+  description: string | null;
+  foundInAgents: string[];
+  sourcePath: string;
+  alreadyInLibrary: boolean;
+}
+
+export interface SkillImportCandidate {
+  name: string;
+  description: string | null;
+  relativePath: string;
+  alreadyExists: boolean;
+}
+
+export interface SkillImportPreview {
+  sourceType: "local" | "github" | string;
+  sourceLabel: string;
+  resolvedRef: string | null;
+  candidates: SkillImportCandidate[];
+}
+
+export interface LibraryProjectSummary {
+  id: string;
+  name: string;
+  rootPath: string;
+  exists: boolean;
+  mcpBindings: Record<string, string[]>;
+  skillBindings: Record<string, string[]>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibrarySyncReport {
+  writtenFiles: string[];
+  backupsCreated: number;
+  skipped: string[];
+  warnings: string[];
+}
+
+export interface LibraryOverview {
+  libraryDir: string;
+  agents: LibraryAgentInfo[];
+  mcpServers: McpServerSummary[];
+  skills: SkillSummary[];
+  projects: LibraryProjectSummary[];
+}
+
+export interface LibraryMutationResult {
+  overview: LibraryOverview;
+  syncReport: LibrarySyncReport;
 }
 
 export interface BootstrapPayload {
