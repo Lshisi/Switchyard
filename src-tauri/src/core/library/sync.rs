@@ -25,6 +25,7 @@ pub fn build_library_overview_in(
     let bound = db.collect_bound_library_agent_ids()?;
     let agents = visible_agents_in(home, &bound, check_system);
     let mcp_servers = db.list_library_mcp_summaries(vault)?;
+    let mcp_health = db.list_library_mcp_health()?;
     let skills = db.list_library_skills()?;
     let projects = db.list_library_projects()?;
 
@@ -32,6 +33,8 @@ pub fn build_library_overview_in(
         library_dir: library_root_dir(app_data_dir).display().to_string(),
         agents,
         mcp_servers,
+        mcp_health,
+        mcp_checking_ids: Vec::new(),
         skills,
         projects,
     })
@@ -556,5 +559,63 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[test]
+    fn mcp_health_cache_should_persist_in_overview_and_cleanup_on_delete() {
+        let (_tmp, db, vault, app_data, home) = test_env();
+        let srv = db
+            .save_library_mcp_server(
+                &vault,
+                &SaveMcpServerRequest {
+                    id: None,
+                    name: "cached-mcp".to_owned(),
+                    transport: "http".to_owned(),
+                    command: None,
+                    args: vec![],
+                    url: Some("http://127.0.0.1:3001/mcp".to_owned()),
+                    env: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    enabled: true,
+                    agents: vec!["codex".to_owned()],
+                    note: None,
+                    startup_timeout_sec: None,
+                    tool_timeout_sec: None,
+                },
+            )
+            .unwrap();
+
+        let health = crate::core::library::McpHealthResult {
+            server_id: srv.id.clone(),
+            server_name: srv.name.clone(),
+            state: "ok".to_owned(),
+            tools_count: 2,
+            tools: vec![
+                crate::core::library::McpToolInfo {
+                    name: "tool_a".to_owned(),
+                    description: Some("First tool".to_owned()),
+                },
+                crate::core::library::McpToolInfo {
+                    name: "tool_b".to_owned(),
+                    description: None,
+                },
+            ],
+            why: None,
+            detail: None,
+            latency_ms: 35,
+            checked_at: "2026-12-30T08:00:00Z".to_owned(),
+        };
+        db.upsert_library_mcp_health("hash_v1", &health).unwrap();
+
+        let overview =
+            build_library_overview_in(&db, &vault, &app_data, &home, false).unwrap();
+        let cached = overview.mcp_health.get(&srv.id).expect("cached health should exist");
+        assert_eq!(cached.tools_count, 2);
+        assert_eq!(cached.tools.len(), 2);
+
+        db.delete_library_mcp_server(&vault, &srv.id).unwrap();
+        let after_delete =
+            build_library_overview_in(&db, &vault, &app_data, &home, false).unwrap();
+        assert!(!after_delete.mcp_health.contains_key(&srv.id));
     }
 }

@@ -168,13 +168,13 @@ export function McpTab({
               >
                 {s.transport}
               </span>
-              {isChecking ? (
+              {isChecking && !health ? (
                 <span
                   className="inline-flex items-center gap-1 shrink-0"
                   style={{ color: "var(--muted)" }}
                 >
                   <RefreshCw size={11} className="animate-spin" />
-                  测试中…
+                  连接中…
                 </span>
               ) : health ? (
                 health.state === "ok" ? (
@@ -186,7 +186,9 @@ export function McpTab({
                     onClick={() => setExpandedToolsId(toolsOpen ? null : s.id)}
                   >
                     <span>· {health.toolsCount} 个工具</span>
-                    {toolsOpen ? (
+                    {isChecking ? (
+                      <RefreshCw size={11} className="animate-spin" />
+                    ) : toolsOpen ? (
                       <ChevronDown size={12} />
                     ) : (
                       <ChevronRight size={12} />
@@ -194,19 +196,29 @@ export function McpTab({
                   </button>
                 ) : health.state === "auth" ? (
                   <span
-                    className="truncate"
+                    className="inline-flex items-center gap-1 truncate"
                     style={{ color: "var(--amber)" }}
                     title={health.detail ?? "需要认证"}
                   >
-                    · {health.detail ?? "需要认证"}
+                    <span className="truncate">
+                      · {health.detail ?? "需要认证"}
+                    </span>
+                    {isChecking && (
+                      <RefreshCw size={11} className="animate-spin shrink-0" />
+                    )}
                   </span>
                 ) : (
                   <span
-                    className="truncate"
+                    className="inline-flex items-center gap-1 truncate"
                     style={{ color: "var(--red)" }}
                     title={health.detail ?? "连接失败"}
                   >
-                    · {health.detail ?? "连接失败"}
+                    <span className="truncate">
+                      · {health.detail ?? "连接失败"}
+                    </span>
+                    {isChecking && (
+                      <RefreshCw size={11} className="animate-spin shrink-0" />
+                    )}
                   </span>
                 )
               ) : s.note ? (

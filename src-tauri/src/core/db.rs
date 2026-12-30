@@ -226,6 +226,18 @@ CREATE TABLE IF NOT EXISTS library_mcp_servers (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS library_mcp_health (
+    server_id TEXT PRIMARY KEY REFERENCES library_mcp_servers(id) ON DELETE CASCADE,
+    config_hash TEXT NOT NULL,
+    state TEXT NOT NULL,
+    tools_count INTEGER NOT NULL DEFAULT 0,
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    why TEXT,
+    detail TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    checked_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS library_skills (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,

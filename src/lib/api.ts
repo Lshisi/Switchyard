@@ -296,8 +296,11 @@ export const api = {
     invoke<LibraryMutationResult>("adopt_agent_mcp_servers", { names }),
   checkMcpServerHealth: (serverId: string) =>
     invoke<McpHealthResult>("check_mcp_server_health", { serverId }),
-  checkAllMcpServersHealth: (onlyEnabled = true) =>
-    invoke<McpHealthResult[]>("check_all_mcp_servers_health", { onlyEnabled }),
+  checkAllMcpServersHealth: (onlyEnabled = true, force = true) =>
+    invoke<McpHealthResult[]>("check_all_mcp_servers_health", {
+      onlyEnabled,
+      force,
+    }),
 
   scanAgentSkills: () => invoke<DiscoveredAgentSkill[]>("scan_agent_skills"),
   adoptAgentSkills: (names: string[]) =>

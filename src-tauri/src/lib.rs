@@ -23,6 +23,7 @@ use crate::commands::{
 };
 use crate::core::db::Database;
 use crate::core::lan_sync::LanSyncRuntime;
+use crate::core::library::mcp_check::McpHealthRuntime;
 use crate::core::usage::UsageScannerCache;
 use crate::core::vault::LocalVault;
 
@@ -88,6 +89,7 @@ pub fn run() {
                 lan_runtime: LanSyncRuntime::default(),
                 gateway_runtime,
                 usage_cache: Arc::new(UsageScannerCache::default()),
+                mcp_health_runtime: Arc::new(McpHealthRuntime::default()),
             });
 
             if should_autostart_gateway {

@@ -595,6 +595,12 @@ export interface McpHealthResult {
   checkedAt: string;
 }
 
+export interface McpHealthEvent {
+  serverId: string;
+  status: "checking" | "done" | string;
+  result: McpHealthResult | null;
+}
+
 export interface DiscoveredAgentMcp {
   name: string;
   transport: string;
@@ -669,6 +675,8 @@ export interface LibraryOverview {
   libraryDir: string;
   agents: LibraryAgentInfo[];
   mcpServers: McpServerSummary[];
+  mcpHealth: Record<string, McpHealthResult>;
+  mcpCheckingIds: string[];
   skills: SkillSummary[];
   projects: LibraryProjectSummary[];
 }

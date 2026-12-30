@@ -18,6 +18,7 @@ use crate::adapters::codex::quota::{fetch_codex_usage, QuotaFetchError};
 use crate::adapters::codex::relay::provider_toml_slug;
 use crate::core::db::Database;
 use crate::core::lan_sync::LanSyncRuntime;
+use crate::core::library::mcp_check::McpHealthRuntime;
 use crate::core::usage::UsageScannerCache;
 use crate::core::vault::LocalVault;
 use crate::error::{AppError, AppResult};
@@ -41,6 +42,7 @@ pub struct AppState {
     pub lan_runtime: LanSyncRuntime,
     pub gateway_runtime: GatewayRuntime,
     pub usage_cache: Arc<UsageScannerCache>,
+    pub mcp_health_runtime: Arc<McpHealthRuntime>,
 }
 
 /// Refreshes the in-memory local API-Key-only multi-provider routing table from SQLite + LocalVault.

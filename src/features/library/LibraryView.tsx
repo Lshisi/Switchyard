@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { Activity, FolderOpen, Github, Plus, RefreshCw } from "lucide-react";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import { api } from "../../lib/api";
@@ -8,6 +9,7 @@ import type {
   LibraryMutationResult,
   LibraryOverview,
   LibraryProjectSummary,
+  McpHealthEvent,
   McpHealthResult,
   McpServerSummary,
   SaveMcpServerRequest,
@@ -71,8 +73,63 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
     [onNotify],
   );
 
+  const subRef = useRef<LibrarySub>(sub);
+  subRef.current = sub;
+  const prevSubRef = useRef<LibrarySub>(sub);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyOverview = useCallback((ov: LibraryOverview) => {
+    setOverview(ov);
+    setHealthMap((prev) => {
+      const next: Record<string, McpHealthResult> = { ...(ov.mcpHealth ?? {}) };
+      for (const [id, cur] of Object.entries(next)) {
+        const existing = prev[id];
+        if (existing && existing.checkedAt > cur.checkedAt) {
+          next[id] = existing;
+        }
+      }
+      return next;
+    });
+    setCheckingIds(new Set(ov.mcpCheckingIds ?? []));
+  }, []);
+
+  const triggerAutoCheckMcp = useCallback((force = false) => {
+    void api
+      .checkAllMcpServersHealth(true, force)
+      .then((results) => {
+        if (!mountedRef.current || results.length === 0) return;
+        setHealthMap((prev) => {
+          const next = { ...prev };
+          for (const r of results) {
+            next[r.serverId] = r;
+          }
+          return next;
+        });
+        setCheckingIds((prev) => {
+          let changed = false;
+          for (const r of results) {
+            if (prev.has(r.serverId)) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) return prev;
+          const next = new Set(prev);
+          for (const r of results) next.delete(r.serverId);
+          return next;
+        });
+      })
+      .catch(() => {});
+  }, []);
+
   const loadAll = useCallback(
-    async (silent = false) => {
+    async (silent = false, forceHealthCheck = false) => {
       if (!silent) setLoading(true);
       setScanningAgents(true);
       try {
@@ -81,9 +138,15 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
           api.scanAgentMcpServers().catch(() => [] as DiscoveredAgentMcp[]),
           api.scanAgentSkills().catch(() => [] as DiscoveredAgentSkill[]),
         ]);
-        setOverview(ov);
+        applyOverview(ov);
         setDiscoveredMcps(mcps);
         setDiscoveredSkills(skills);
+        if (
+          subRef.current === "mcp" &&
+          ov.mcpServers.some((s) => s.enabled)
+        ) {
+          triggerAutoCheckMcp(forceHealthCheck);
+        }
       } catch (err) {
         onNotify(String(err));
       } finally {
@@ -91,18 +154,65 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
         setScanningAgents(false);
       }
     },
-    [onNotify],
+    [applyOverview, onNotify, triggerAutoCheckMcp],
   );
 
   useEffect(() => {
-    void loadAll(false);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<McpHealthEvent>("switchyard://mcp-health-updated", (ev) => {
+      if (disposed) return;
+      const { serverId, status, result } = ev.payload;
+      if (status === "checking") {
+        setCheckingIds((prev) => {
+          if (prev.has(serverId)) return prev;
+          const next = new Set(prev);
+          next.add(serverId);
+          return next;
+        });
+      } else {
+        setCheckingIds((prev) => {
+          if (!prev.has(serverId)) return prev;
+          const next = new Set(prev);
+          next.delete(serverId);
+          return next;
+        });
+        if (result) {
+          setHealthMap((prev) => ({ ...prev, [serverId]: result }));
+        }
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    void loadAll(false, false);
   }, [loadAll]);
 
   useEffect(() => {
     if (refreshTick > 0) {
-      void loadAll(true);
+      void loadAll(true, subRef.current === "mcp");
     }
   }, [refreshTick, loadAll]);
+
+  const hasEnabledMcp =
+    overview?.mcpServers.some((s) => s.enabled) ?? false;
+
+  useEffect(() => {
+    const prev = prevSubRef.current;
+    prevSubRef.current = sub;
+    if (prev !== "mcp" && sub === "mcp" && hasEnabledMcp) {
+      triggerAutoCheckMcp(false);
+    }
+  }, [sub, hasEnabledMcp, triggerAutoCheckMcp]);
 
   const refreshDiscoveredMcps = useCallback(async () => {
     setScanningAgents(true);
@@ -130,7 +240,7 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
     setSyncing(true);
     try {
       const res = await api.syncLibraryAll();
-      setOverview(res.overview);
+      applyOverview(res.overview);
       onRefreshLogs();
       notifySyncOutcome(
         res.syncReport.writtenFiles.length > 0
@@ -149,9 +259,12 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
 
   const handleSaveMcp = async (req: SaveMcpServerRequest) => {
     const res = await api.saveMcpServer(req);
-    setOverview(res.overview);
+    applyOverview(res.overview);
     onRefreshLogs();
     void refreshDiscoveredMcps();
+    if (req.enabled) {
+      triggerAutoCheckMcp(false);
+    }
     notifySyncOutcome(
       req.id ? `已更新 MCP 服务器「${req.name}」` : `已添加 MCP 服务器「${req.name}」`,
       res,
@@ -161,11 +274,15 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
   const handleToggleMcpEnabled = async (srv: McpServerSummary) => {
     setBusyId(srv.id);
     try {
-      const res = await api.toggleMcpServerEnabled(srv.id, !srv.enabled);
-      setOverview(res.overview);
+      const nextEnabled = !srv.enabled;
+      const res = await api.toggleMcpServerEnabled(srv.id, nextEnabled);
+      applyOverview(res.overview);
       onRefreshLogs();
+      if (nextEnabled) {
+        triggerAutoCheckMcp(false);
+      }
       notifySyncOutcome(
-        !srv.enabled ? `已启用「${srv.name}」` : `已关闭「${srv.name}」`,
+        nextEnabled ? `已启用「${srv.name}」` : `已关闭「${srv.name}」`,
         res,
       );
     } catch (err) {
@@ -182,7 +299,7 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
     setBusyId(srv.id);
     try {
       const res = await api.setMcpServerAgents(srv.id, nextAgents);
-      setOverview(res.overview);
+      applyOverview(res.overview);
       onRefreshLogs();
       notifySyncOutcome(`已同步「${srv.name}」`, res);
     } catch (err) {
@@ -196,12 +313,7 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
     setBusyId(srv.id);
     try {
       const res = await api.deleteMcpServer(srv.id);
-      setOverview(res.overview);
-      setHealthMap((prev) => {
-        const next = { ...prev };
-        delete next[srv.id];
-        return next;
-      });
+      applyOverview(res.overview);
       onRefreshLogs();
       void refreshDiscoveredMcps();
       notifySyncOutcome(`已删除「${srv.name}」`, res);
@@ -221,7 +333,7 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
     });
     try {
       const res = await api.adoptAgentMcpServers(names);
-      setOverview(res.overview);
+      applyOverview(res.overview);
       // Immediately mark adopted items locally so UI updates with zero lag.
       const lowerSet = new Set(names.map((n) => n.toLowerCase()));
       setDiscoveredMcps((prev) =>
@@ -232,6 +344,7 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
         ),
       );
       onRefreshLogs();
+      triggerAutoCheckMcp(false);
       notifySyncOutcome(`已接管 ${names.length} 个 MCP 服务器`, res);
     } catch (err) {
       onNotify(String(err));
@@ -263,7 +376,7 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
   const handleCheckAllMcp = async () => {
     setCheckingAll(true);
     try {
-      const results = await api.checkAllMcpServersHealth(true);
+      const results = await api.checkAllMcpServersHealth(true, true);
       setHealthMap((prev) => {
         const next = { ...prev };
         for (const r of results) {
@@ -271,8 +384,10 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
         }
         return next;
       });
-      const okCount = results.filter((r) => r.state === "ok").length;
-      onNotify(`MCP 检测完成：${okCount}/${results.length} 个连接正常`);
+      if (results.length > 0) {
+        const okCount = results.filter((r) => r.state === "ok").length;
+        onNotify(`MCP 检测完成：${okCount}/${results.length} 个连接正常`);
+      }
     } catch (err) {
       onNotify(String(err));
     } finally {
@@ -434,7 +549,12 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
     );
   }
 
-  const enabledMcpCount = overview.mcpServers.filter((s) => s.enabled).length;
+  const enabledMcpServers = overview.mcpServers.filter((s) => s.enabled);
+  const enabledMcpCount = enabledMcpServers.length;
+  const allEnabledChecking =
+    enabledMcpCount > 0 &&
+    enabledMcpServers.every((s) => checkingIds.has(s.id));
+  const busyCheckAll = checkingAll || allEnabledChecking;
 
   return (
     <div className="flex-1 flex flex-col gap-3">
@@ -463,12 +583,15 @@ export function LibraryView({ refreshTick, onRefreshLogs, onNotify }: Props) {
               {enabledMcpCount > 0 && (
                 <button
                   type="button"
-                  disabled={checkingAll}
+                  disabled={busyCheckAll}
                   className="mg-pill"
                   onClick={() => void handleCheckAllMcp()}
                 >
-                  <Activity size={12} />
-                  {checkingAll ? "测试中…" : "全部测试"}
+                  <Activity
+                    size={12}
+                    className={busyCheckAll ? "animate-pulse" : ""}
+                  />
+                  {busyCheckAll ? "检测中…" : "全部测试"}
                 </button>
               )}
               <button

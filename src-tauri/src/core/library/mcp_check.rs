@@ -4,9 +4,13 @@
 //! `notifications/initialized` -> `tools/list`), then immediately closes/reaps the session without
 //! mutating any configuration file on disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -15,16 +19,316 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 use crate::core::library::mcp_config::ResolvedMcpServer;
 use crate::core::library::{McpHealthResult, McpToolInfo};
 
+pub const MCP_HEALTH_UPDATED_EVENT: &str = "switchyard://mcp-health-updated";
+pub const MAX_CONCURRENT_CHECKS: usize = 4;
+
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const STDIO_TIMEOUT: Duration = Duration::from_secs(25);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_CONCURRENT_CHECKS: usize = 4;
 const MAX_TOOL_LIST: usize = 200;
+
+/// Freshness TTLs used for automatic background checks within the same app session.
+const AUTO_RECHECK_OK_TTL: Duration = Duration::from_secs(5 * 60);
+const AUTO_RECHECK_ERR_TTL: Duration = Duration::from_secs(30);
+
+struct CheckedStamp {
+    checked_at: Instant,
+    was_ok: bool,
+    config_hash: String,
+}
+
+#[derive(Default)]
+struct McpHealthRuntimeInner {
+    in_flight: HashMap<String, watch::Receiver<Option<McpHealthResult>>>,
+    session_checked: HashMap<String, CheckedStamp>,
+}
+
+/// Coordinates per-server in-flight deduplication and session freshness for MCP health probes.
+#[derive(Default)]
+pub struct McpHealthRuntime {
+    inner: Mutex<McpHealthRuntimeInner>,
+}
+
+/// RAII flight handle guaranteeing `in_flight` cleanup even if a probe is cancelled or panics.
+pub struct McpCheckFlight {
+    runtime: Arc<McpHealthRuntime>,
+    server_id: String,
+    tx: Option<watch::Sender<Option<McpHealthResult>>>,
+    finished: bool,
+}
+
+impl McpCheckFlight {
+    /// Marks the probe complete, publishes the result to any coalesced waiters, and records freshness.
+    pub fn complete(mut self, config_hash: &str, result: McpHealthResult) {
+        let was_ok = result.state == "ok";
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        self.runtime
+            .finish_flight(&self.server_id, Some((config_hash, was_ok)));
+        self.finished = true;
+    }
+
+    /// Aborts the flight without updating session freshness (e.g., server deleted or edited mid-flight).
+    pub fn discard(mut self) {
+        self.tx.take();
+        self.runtime.finish_flight(&self.server_id, None);
+        self.finished = true;
+    }
+}
+
+impl Drop for McpCheckFlight {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tx.take();
+            self.runtime.finish_flight(&self.server_id, None);
+        }
+    }
+}
+
+impl McpHealthRuntime {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, McpHealthRuntimeInner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub fn in_flight_ids(&self) -> Vec<String> {
+        let guard = self.lock_inner();
+        let mut ids: Vec<String> = guard.in_flight.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn should_auto_check(&self, server_id: &str, config_hash: &str) -> bool {
+        self.should_auto_check_with_ttl(
+            server_id,
+            config_hash,
+            AUTO_RECHECK_OK_TTL,
+            AUTO_RECHECK_ERR_TTL,
+        )
+    }
+
+    fn should_auto_check_with_ttl(
+        &self,
+        server_id: &str,
+        config_hash: &str,
+        ok_ttl: Duration,
+        err_ttl: Duration,
+    ) -> bool {
+        let guard = self.lock_inner();
+        if guard.in_flight.contains_key(server_id) {
+            return false;
+        }
+        let Some(stamp) = guard.session_checked.get(server_id) else {
+            return true;
+        };
+        if stamp.config_hash != config_hash {
+            return true;
+        }
+        let ttl = if stamp.was_ok { ok_ttl } else { err_ttl };
+        stamp.checked_at.elapsed() >= ttl
+    }
+
+    pub fn try_begin(
+        self: &Arc<Self>,
+        server_id: &str,
+    ) -> Result<McpCheckFlight, watch::Receiver<Option<McpHealthResult>>> {
+        let mut guard = self.lock_inner();
+        if let Some(existing_rx) = guard.in_flight.get(server_id) {
+            return Err(existing_rx.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        guard.in_flight.insert(server_id.to_owned(), rx);
+        Ok(McpCheckFlight {
+            runtime: Arc::clone(self),
+            server_id: server_id.to_owned(),
+            tx: Some(tx),
+            finished: false,
+        })
+    }
+
+    pub fn invalidate(&self, server_id: &str) {
+        let mut guard = self.lock_inner();
+        guard.session_checked.remove(server_id);
+    }
+
+    fn finish_flight(&self, server_id: &str, stamp: Option<(&str, bool)>) {
+        let mut guard = self.lock_inner();
+        guard.in_flight.remove(server_id);
+        if let Some((config_hash, was_ok)) = stamp {
+            guard.session_checked.insert(
+                server_id.to_owned(),
+                CheckedStamp {
+                    checked_at: Instant::now(),
+                    was_ok,
+                    config_hash: config_hash.to_owned(),
+                },
+            );
+        }
+    }
+
+    pub async fn wait_for_flight(
+        rx: &mut watch::Receiver<Option<McpHealthResult>>,
+    ) -> Option<McpHealthResult> {
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return Some(res);
+            }
+            if rx.changed().await.is_err() {
+                return rx.borrow().clone();
+            }
+        }
+    }
+}
+
+fn is_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            domain.eq_ignore_ascii_case("localhost") || domain.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn build_http_client(
+    raw_url: &str,
+    total_timeout: Option<Duration>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    } else {
+        builder = builder.connect_timeout(Duration::from_secs(10));
+    }
+    if is_loopback_url(raw_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_node_version_tuple(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_nvm_node_bins(home: &std::path::Path) -> Vec<String> {
+    let versions_dir = home.join(".nvm/versions/node");
+    let Ok(entries) = std::fs::read_dir(&versions_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((name, bin))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_by(|a, b| {
+        parse_node_version_tuple(&b.0)
+            .cmp(&parse_node_version_tuple(&a.0))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+
+    let mut ordered = Vec::new();
+    if let Ok(default_raw) = std::fs::read_to_string(home.join(".nvm/alias/default")) {
+        let alias = default_raw.trim();
+        if !alias.is_empty() && !alias.starts_with("lts/") {
+            let normalized = alias.trim_start_matches('v');
+            if let Some((_, bin)) = candidates.iter().find(|(name, _)| {
+                let ver = name.trim_start_matches('v');
+                ver == normalized
+                    || ver
+                        .strip_prefix(normalized)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }) {
+                ordered.push(bin.display().to_string());
+            }
+        }
+    }
+    if let Some((_, highest_bin)) = candidates.first() {
+        let s = highest_bin.display().to_string();
+        if !ordered.contains(&s) {
+            ordered.push(s);
+        }
+    }
+    ordered
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_augmented_path() -> String {
+    let mut dirs_list: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_dir = |p: String| {
+        if !p.is_empty() && seen.insert(p.clone()) {
+            dirs_list.push(p);
+        }
+    };
+
+    if let Ok(current) = std::env::var("PATH") {
+        for seg in current.split(':') {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                push_dir(trimmed.to_owned());
+            }
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        for nvm_bin in resolve_nvm_node_bins(&home) {
+            push_dir(nvm_bin);
+        }
+        let home_candidates = [
+            home.join(".volta/bin"),
+            home.join(".fnm/current/bin"),
+            home.join(".nodenv/shims"),
+            home.join(".asdf/shims"),
+            home.join(".local/share/mise/shims"),
+            home.join(".bun/bin"),
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".pyenv/shims"),
+        ];
+        for cand in home_candidates {
+            if cand.is_dir() {
+                push_dir(cand.display().to_string());
+            }
+        }
+    }
+
+    for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        if Path::new(sys).is_dir() {
+            push_dir(sys.to_owned());
+        }
+    }
+
+    dirs_list.join(":")
+}
 
 /// Expands `${ENV_VAR}` references from the current process environment (leaving unknown refs intact).
 fn expand_env_refs(input: &str) -> String {
@@ -259,17 +563,11 @@ async fn check_stdio(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Ensure common macOS user binary paths (Homebrew, nvm, cargo, .local/bin) are reachable in GUI bundles.
+    // Ensure common macOS user binary paths (Homebrew, nvm, volta, fnm, mise, cargo, .local/bin)
+    // are reachable when Switchyard is launched as a packaged GUI `.app` bundle.
     #[cfg(target_os = "macos")]
     {
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        let home = dirs::home_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let augmented = format!(
-            "{current_path}:/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin"
-        );
-        cmd.env("PATH", augmented);
+        cmd.env("PATH", build_macos_augmented_path());
     }
 
     #[cfg(target_os = "windows")]
@@ -374,7 +672,11 @@ async fn check_stdio(
         Ok::<Value, String>(list_resp)
     };
 
-    let outcome = tokio::time::timeout(STDIO_TIMEOUT, session_fut).await;
+    let stdio_timeout = server
+        .startup_timeout_sec
+        .map(|s| Duration::from_secs(s.clamp(5, 60) as u64))
+        .unwrap_or(STDIO_TIMEOUT);
+    let outcome = tokio::time::timeout(stdio_timeout, session_fut).await;
     drop(stdin);
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -399,9 +701,9 @@ async fn check_stdio(
         }
         Err(_) => {
             let detail = if !stderr_tail.is_empty() {
-                format!("启动或握手超时 ({}s) · {stderr_tail}", STDIO_TIMEOUT.as_secs())
+                format!("启动或握手超时 ({}s) · {stderr_tail}", stdio_timeout.as_secs())
             } else {
-                format!("启动或握手超时 ({}s)", STDIO_TIMEOUT.as_secs())
+                format!("启动或握手超时 ({}s)", stdio_timeout.as_secs())
             };
             err_result(server_id, &server.name, "error", "timeout", detail, started)
         }
@@ -494,7 +796,7 @@ async fn check_streamable_http(
         );
     };
 
-    let client = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
+    let client = match build_http_client(url, Some(HTTP_TIMEOUT)) {
         Ok(c) => c,
         Err(e) => {
             return err_result(
@@ -560,6 +862,7 @@ async fn check_streamable_http(
         .unwrap_or("")
         .to_owned();
     let init_body = init_resp.text().await.unwrap_or_default();
+    let mut negotiated_version = MCP_PROTOCOL_VERSION.to_owned();
     if let Some(parsed) = parse_http_rpc_body(&init_ct, &init_body, 1) {
         if let Some(err) = parsed.get("error") {
             return err_result(
@@ -571,6 +874,15 @@ async fn check_streamable_http(
                 started,
             );
         }
+        if let Some(ver) = parsed
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            negotiated_version = ver.to_owned();
+        }
     }
 
     // Best-effort notifications/initialized
@@ -579,6 +891,7 @@ async fn check_streamable_http(
         .headers(base_headers.clone())
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json")
+        .header("MCP-Protocol-Version", &negotiated_version)
         .json(&initialized_notification_payload());
     if let Some(ref sid) = session_id {
         notif_req = notif_req.header("Mcp-Session-Id", sid);
@@ -591,6 +904,7 @@ async fn check_streamable_http(
         .headers(base_headers)
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json")
+        .header("MCP-Protocol-Version", &negotiated_version)
         .json(&tools_list_payload());
     if let Some(ref sid) = session_id {
         list_req = list_req.header("Mcp-Session-Id", sid);
@@ -674,10 +988,7 @@ async fn check_legacy_sse(
         );
     };
 
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-    {
+    let client = match build_http_client(sse_url, None) {
         Ok(c) => c,
         Err(e) => {
             return err_result(
@@ -830,5 +1141,91 @@ async fn check_legacy_sse(
             format!("SSE 握手超时 ({}s)", HTTP_TIMEOUT.as_secs()),
             started,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ok(server_id: &str) -> McpHealthResult {
+        McpHealthResult {
+            server_id: server_id.to_owned(),
+            server_name: "demo".to_owned(),
+            state: "ok".to_owned(),
+            tools_count: 3,
+            tools: vec![McpToolInfo {
+                name: "ping".to_owned(),
+                description: Some("Ping tool".to_owned()),
+            }],
+            why: None,
+            detail: None,
+            latency_ms: 42,
+            checked_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_should_deduplicate_in_flight_and_respect_freshness() {
+        let rt = Arc::new(McpHealthRuntime::default());
+        assert!(rt.should_auto_check("s1", "hash_a"));
+
+        let flight = rt.try_begin("s1").expect("first flight should acquire");
+        assert_eq!(rt.in_flight_ids(), vec!["s1".to_owned()]);
+        assert!(!rt.should_auto_check("s1", "hash_a"));
+
+        let mut waiter = rt
+            .try_begin("s1")
+            .err()
+            .expect("second caller should coalesce on in-flight flight");
+
+        let waiter_task = tokio::spawn(async move { McpHealthRuntime::wait_for_flight(&mut waiter).await });
+        flight.complete("hash_a", sample_ok("s1"));
+
+        let received = waiter_task.await.unwrap().expect("waiter should receive result");
+        assert_eq!(received.tools_count, 3);
+        assert!(rt.in_flight_ids().is_empty());
+        assert!(!rt.should_auto_check("s1", "hash_a"));
+        // Changing config hash immediately invalidates freshness.
+        assert!(rt.should_auto_check("s1", "hash_b"));
+        // Explicitly invalidating also re-enables auto-check.
+        rt.invalidate("s1");
+        assert!(rt.should_auto_check("s1", "hash_a"));
+    }
+
+    #[tokio::test]
+    async fn runtime_should_release_in_flight_on_drop() {
+        let rt = Arc::new(McpHealthRuntime::default());
+        let flight = rt.try_begin("s2").expect("acquire");
+        let mut waiter = rt.try_begin("s2").err().expect("coalesce");
+        drop(flight);
+
+        assert!(rt.in_flight_ids().is_empty());
+        assert!(McpHealthRuntime::wait_for_flight(&mut waiter).await.is_none());
+        assert!(rt.should_auto_check("s2", "hash_a"));
+    }
+
+    #[test]
+    fn is_loopback_url_should_detect_local_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:3001/mcp"));
+        assert!(is_loopback_url("http://localhost:8080/mcp"));
+        assert!(is_loopback_url("http://[::1]:3001/mcp"));
+        assert!(!is_loopback_url("https://java.agentscope.io/mcp"));
+    }
+
+    #[test]
+    fn resolve_nvm_node_bins_should_prefer_default_alias_then_highest_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.1/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v20.19.0/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v22.23.4/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
+        std::fs::write(home.join(".nvm/alias/default"), "20\n").unwrap();
+
+        let bins = resolve_nvm_node_bins(home);
+        assert_eq!(bins.len(), 2);
+        assert!(bins[0].contains("v20.19.0"));
+        assert!(bins[1].contains("v22.23.4"));
     }
 }

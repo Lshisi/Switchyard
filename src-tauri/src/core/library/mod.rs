@@ -144,6 +144,15 @@ pub struct McpHealthResult {
     pub checked_at: String,
 }
 
+/// Progressive event emitted over Tauri IPC while checking MCP servers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpHealthEvent {
+    pub server_id: String,
+    pub status: String, // "checking" | "done"
+    pub result: Option<McpHealthResult>,
+}
+
 /// An MCP server found in one or more local agent config files that is not yet in Switchyard's library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,6 +250,10 @@ pub struct LibraryOverview {
     pub library_dir: String,
     pub agents: Vec<LibraryAgentInfo>,
     pub mcp_servers: Vec<McpServerSummary>,
+    #[serde(default)]
+    pub mcp_health: BTreeMap<String, McpHealthResult>,
+    #[serde(default)]
+    pub mcp_checking_ids: Vec<String>,
     pub skills: Vec<SkillSummary>,
     pub projects: Vec<LibraryProjectSummary>,
 }

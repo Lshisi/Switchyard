@@ -6,15 +6,20 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Semaphore;
 
-use crate::commands::{lock_state, AppState};
+use crate::commands::{lock_state, AppState, CoreState};
 use crate::core::library::agents::default_home_dir;
-use crate::core::library::mcp_check::{check_all_mcp_servers, check_mcp_server};
+use crate::core::library::mcp_check::{
+    check_mcp_server, McpCheckFlight, McpHealthRuntime, MAX_CONCURRENT_CHECKS,
+    MCP_HEALTH_UPDATED_EVENT,
+};
 use crate::core::library::mcp_config::{
     parse_mcp_json_snippet, read_discovered_mcp_for_adoption_in, resolve_stored_mcp,
-    scan_agent_mcp_servers_in,
+    scan_agent_mcp_servers_in, ResolvedMcpServer,
 };
 use crate::core::library::skills::{
     discover_skills_in_dir, fetch_github_source_to_temp, hash_skill_dir,
@@ -28,10 +33,65 @@ use crate::core::library::sync::{
 };
 use crate::core::library::{
     library_root_dir, DiscoveredAgentMcp, DiscoveredAgentSkill, LibraryMutationResult,
-    LibraryOverview, LibrarySyncReport, McpHealthResult, McpServerDetail, SaveMcpServerRequest,
-    SkillImportCandidate, SkillImportPreview,
+    LibraryOverview, LibrarySyncReport, McpHealthEvent, McpHealthResult, McpServerDetail,
+    SaveMcpServerRequest, SkillImportCandidate, SkillImportPreview,
 };
 use crate::error::{AppError, AppResult};
+
+fn build_overview(state: &AppState, guard: &CoreState, home: &Path) -> AppResult<LibraryOverview> {
+    let mut overview =
+        build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, home, true)?;
+    overview.mcp_checking_ids = state.mcp_health_runtime.in_flight_ids();
+    Ok(overview)
+}
+
+fn emit_mcp_health_event(app: &AppHandle, server_id: &str, status: &str, result: Option<McpHealthResult>) {
+    let _ = app.emit(
+        MCP_HEALTH_UPDATED_EVENT,
+        McpHealthEvent {
+            server_id: server_id.to_owned(),
+            status: status.to_owned(),
+            result,
+        },
+    );
+}
+
+async fn run_mcp_check_with_flight(
+    app: AppHandle,
+    server_id: String,
+    resolved: ResolvedMcpServer,
+    config_hash: String,
+    flight: McpCheckFlight,
+) -> Option<McpHealthResult> {
+    let result = check_mcp_server(&server_id, &resolved).await;
+    let still_matching = {
+        let state = app.state::<AppState>();
+        let matched = match lock_state(&state) {
+            Ok(guard) => match guard.db.get_library_mcp_record(&server_id) {
+                Ok(current_rec) => match resolve_stored_mcp(&current_rec, &guard.vault) {
+                    Ok(current_resolved) if current_resolved.semantic_hash() == config_hash => {
+                        let _ = guard.db.upsert_library_mcp_health(&config_hash, &result);
+                        true
+                    }
+                    _ => false,
+                },
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        matched
+    };
+
+    if still_matching {
+        flight.complete(&config_hash, result.clone());
+        emit_mcp_health_event(&app, &server_id, "done", Some(result.clone()));
+        Some(result)
+    } else {
+        flight.discard();
+        emit_mcp_health_event(&app, &server_id, "done", None);
+        None
+    }
+}
 
 async fn run_blocking<T, F>(app: AppHandle, f: F) -> AppResult<T>
 where
@@ -51,7 +111,7 @@ pub async fn get_library_overview(app: AppHandle) -> AppResult<LibraryOverview> 
     run_blocking(app, |state| {
         let guard = lock_state(state)?;
         let home = default_home_dir();
-        build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)
+        build_overview(state, &guard, &home)
     })
     .await
 }
@@ -100,7 +160,25 @@ pub async fn save_mcp_server(
         let guard = lock_state(state)?;
         let home = default_home_dir();
         let is_update = req.id.is_some();
+        let prev_hash = req.id.as_deref().and_then(|existing_id| {
+            guard
+                .db
+                .get_library_mcp_record(existing_id)
+                .ok()
+                .and_then(|rec| resolve_stored_mcp(&rec, &guard.vault).ok())
+                .map(|r| r.semantic_hash())
+        });
         let saved = guard.db.save_library_mcp_server(&guard.vault, &req)?;
+        let next_hash = guard
+            .db
+            .get_library_mcp_record(&saved.id)
+            .ok()
+            .and_then(|rec| resolve_stored_mcp(&rec, &guard.vault).ok())
+            .map(|r| r.semantic_hash());
+        if prev_hash != next_hash {
+            let _ = guard.db.delete_library_mcp_health(&saved.id);
+            state.mcp_health_runtime.invalidate(&saved.id);
+        }
         let mut report = LibrarySyncReport::default();
         sync_global_mcp_in(
             &guard.db,
@@ -130,7 +208,7 @@ pub async fn save_mcp_server(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -175,7 +253,7 @@ pub async fn toggle_mcp_server_enabled(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -208,7 +286,7 @@ pub async fn set_mcp_server_agents(
             .db
             .append_log("library", &rec.name, "update_mcp_agents", "ok", None);
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -226,6 +304,7 @@ pub async fn delete_mcp_server(
         let guard = lock_state(state)?;
         let home = default_home_dir();
         let removed = guard.db.delete_library_mcp_server(&guard.vault, &server_id)?;
+        state.mcp_health_runtime.invalidate(&removed.id);
         let mut report = LibrarySyncReport::default();
         sync_global_mcp_in(
             &guard.db,
@@ -247,7 +326,7 @@ pub async fn delete_mcp_server(
             .db
             .append_log("library", &removed.name, "delete_mcp_server", "ok", None);
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -323,7 +402,7 @@ pub async fn adopt_agent_mcp_servers(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -334,25 +413,46 @@ pub async fn adopt_agent_mcp_servers(
 
 #[tauri::command]
 pub async fn check_mcp_server_health(
-    state: State<'_, AppState>,
+    app: AppHandle,
     server_id: String,
 ) -> AppResult<McpHealthResult> {
-    let (id, resolved) = {
+    let (id, resolved, config_hash, runtime) = {
+        let state = app.state::<AppState>();
         let guard = lock_state(&state)?;
         let rec = guard.db.get_library_mcp_record(&server_id)?;
         let resolved = resolve_stored_mcp(&rec, &guard.vault)?;
-        (rec.id, resolved)
+        let config_hash = resolved.semantic_hash();
+        (
+            rec.id,
+            resolved,
+            config_hash,
+            Arc::clone(&state.mcp_health_runtime),
+        )
     };
-    Ok(check_mcp_server(&id, &resolved).await)
+
+    match runtime.try_begin(&id) {
+        Ok(flight) => {
+            emit_mcp_health_event(&app, &id, "checking", None);
+            run_mcp_check_with_flight(app, id, resolved, config_hash, flight)
+                .await
+                .ok_or_else(|| AppError::InvalidInput("MCP 服务器配置已变更，请重新测试".to_owned()))
+        }
+        Err(mut rx) => McpHealthRuntime::wait_for_flight(&mut rx)
+            .await
+            .ok_or_else(|| AppError::InvalidInput("MCP 服务器配置已变更，请重新测试".to_owned())),
+    }
 }
 
 #[tauri::command]
 pub async fn check_all_mcp_servers_health(
-    state: State<'_, AppState>,
+    app: AppHandle,
     only_enabled: Option<bool>,
+    force: Option<bool>,
 ) -> AppResult<Vec<McpHealthResult>> {
     let only_enabled = only_enabled.unwrap_or(true);
-    let targets = {
+    let force = force.unwrap_or(true);
+    let (targets, runtime) = {
+        let state = app.state::<AppState>();
         let guard = lock_state(&state)?;
         let records = guard.db.list_library_mcp_records()?;
         let mut list = Vec::new();
@@ -361,12 +461,55 @@ pub async fn check_all_mcp_servers_health(
                 continue;
             }
             if let Ok(resolved) = resolve_stored_mcp(&rec, &guard.vault) {
-                list.push((rec.id, resolved));
+                let hash = resolved.semantic_hash();
+                list.push((rec.id, resolved, hash));
             }
         }
-        list
+        (list, Arc::clone(&state.mcp_health_runtime))
     };
-    Ok(check_all_mcp_servers(targets).await)
+
+    let mut to_run = Vec::new();
+    let mut to_wait = Vec::new();
+    for (id, resolved, config_hash) in targets {
+        if !force && !runtime.should_auto_check(&id, &config_hash) {
+            continue;
+        }
+        match runtime.try_begin(&id) {
+            Ok(flight) => {
+                emit_mcp_health_event(&app, &id, "checking", None);
+                to_run.push((id, resolved, config_hash, flight));
+            }
+            Err(rx) => {
+                if force {
+                    to_wait.push(rx);
+                }
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CHECKS));
+    let mut handles = Vec::with_capacity(to_run.len() + to_wait.len());
+    for (id, resolved, config_hash, flight) in to_run {
+        let permit_sem = Arc::clone(&sem);
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok()?;
+            run_mcp_check_with_flight(app_clone, id, resolved, config_hash, flight).await
+        }));
+    }
+    for mut rx in to_wait {
+        handles.push(tokio::spawn(async move {
+            McpHealthRuntime::wait_for_flight(&mut rx).await
+        }));
+    }
+
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(Some(res)) = handle.await {
+            out.push(res);
+        }
+    }
+    Ok(out)
 }
 
 // -----------------------------------------------------------------------------
@@ -429,7 +572,7 @@ pub async fn adopt_agent_skills(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -477,7 +620,7 @@ pub async fn import_skills_from_local(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -616,7 +759,7 @@ pub async fn import_skills_from_github(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -654,7 +797,7 @@ pub async fn toggle_skill_enabled(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -680,7 +823,7 @@ pub async fn set_skill_agents(
             .db
             .append_log("library", &skill.name, "update_skill_agents", "ok", None);
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -701,7 +844,7 @@ pub async fn update_skill_note(
         guard
             .db
             .update_library_skill_note(&skill_id, note.as_deref())?;
-        build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)
+        build_overview(state, &guard, &home)
     })
     .await
 }
@@ -739,7 +882,7 @@ pub async fn delete_skill(
             .db
             .append_log("library", &removed.name, "delete_skill", "ok", None);
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -767,7 +910,7 @@ pub async fn add_library_project(
         let _ = guard
             .db
             .append_log("library", &proj.name, "add_library_project", "ok", None);
-        build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)
+        build_overview(state, &guard, &home)
     })
     .await
 }
@@ -805,7 +948,7 @@ pub async fn remove_library_project(
             None,
         );
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -847,7 +990,7 @@ pub async fn set_project_mcp_binding(
             &mut report,
         )?;
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -889,7 +1032,7 @@ pub async fn set_project_skill_binding(
             &mut report,
         )?;
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,
@@ -925,7 +1068,7 @@ pub async fn sync_library_all(app: AppHandle) -> AppResult<LibraryMutationResult
             .db
             .append_log("library", "all", "sync_library_all", "ok", None);
         let overview =
-            build_library_overview_in(&guard.db, &guard.vault, &guard.app_data_dir, &home, true)?;
+            build_overview(state, &guard, &home)?;
         Ok(LibraryMutationResult {
             overview,
             sync_report: report,

@@ -11,7 +11,8 @@ use crate::core::db::Database;
 use crate::core::library::agents::normalize_agent_ids;
 use crate::core::library::{
     load_mcp_secrets, save_mcp_secrets, validate_mcp_request, AppliedRecord, LibraryProjectSummary,
-    McpServerDetail, McpServerSecrets, McpServerSummary, SaveMcpServerRequest, SkillSummary,
+    McpHealthResult, McpServerDetail, McpServerSecrets, McpServerSummary, McpToolInfo,
+    SaveMcpServerRequest, SkillSummary,
 };
 use crate::core::vault::LocalVault;
 use crate::error::{AppError, AppResult};
@@ -337,6 +338,8 @@ impl Database {
         if let Some(ref r) = existing.secret_ref {
             let _ = vault.delete(r);
         }
+        self.conn
+            .execute("DELETE FROM library_mcp_health WHERE server_id = ?1", params![id])?;
         self.conn.execute("DELETE FROM library_mcp_servers WHERE id = ?1", params![id])?;
         // Also strip bindings referencing this server from all projects.
         for proj in self.list_library_projects()? {
@@ -347,6 +350,98 @@ impl Database {
             }
         }
         Ok(existing)
+    }
+
+    // -------------------------------------------------------------------------
+    // MCP Health Cache
+    // -------------------------------------------------------------------------
+
+    pub fn list_library_mcp_health(&self) -> AppResult<BTreeMap<String, McpHealthResult>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT h.server_id, s.name, h.state, h.tools_count, h.tools_json,
+                    h.why, h.detail, h.latency_ms, h.checked_at
+             FROM library_mcp_health h
+             INNER JOIN library_mcp_servers s ON s.id = h.server_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tools_raw: String = row.get(4)?;
+            let tools = serde_json::from_str::<Vec<McpToolInfo>>(&tools_raw).unwrap_or_default();
+            let tools_count = usize::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0);
+            let latency_ms = u64::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(0);
+            Ok(McpHealthResult {
+                server_id: row.get(0)?,
+                server_name: row.get(1)?,
+                state: row.get(2)?,
+                tools_count,
+                tools,
+                why: row.get(5)?,
+                detail: row.get(6)?,
+                latency_ms,
+                checked_at: row.get(8)?,
+            })
+        })?;
+        let mut out = BTreeMap::new();
+        for item in rows {
+            let res = item?;
+            out.insert(res.server_id.clone(), res);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_library_mcp_health(
+        &self,
+        config_hash: &str,
+        result: &McpHealthResult,
+    ) -> AppResult<()> {
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM library_mcp_servers WHERE id = ?1",
+                params![result.server_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Ok(());
+        }
+        let tools_json = serde_json::to_string(&result.tools)?;
+        let tools_count = i64::try_from(result.tools_count).unwrap_or(i64::MAX);
+        let latency_ms = i64::try_from(result.latency_ms).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO library_mcp_health
+                (server_id, config_hash, state, tools_count, tools_json, why, detail, latency_ms, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(server_id) DO UPDATE SET
+                config_hash = excluded.config_hash,
+                state = excluded.state,
+                tools_count = excluded.tools_count,
+                tools_json = excluded.tools_json,
+                why = excluded.why,
+                detail = excluded.detail,
+                latency_ms = excluded.latency_ms,
+                checked_at = excluded.checked_at",
+            params![
+                result.server_id,
+                config_hash,
+                result.state,
+                tools_count,
+                tools_json,
+                result.why,
+                result.detail,
+                latency_ms,
+                result.checked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_library_mcp_health(&self, server_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM library_mcp_health WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
