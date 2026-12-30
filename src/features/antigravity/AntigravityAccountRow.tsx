@@ -189,7 +189,7 @@ export function AntigravityAccountRow({
                 <button
                   type="button"
                   disabled={discovering}
-                  className="mg-link-btn ml-0.5"
+                  className="mg-pill ml-0.5"
                   onClick={onDiscoverLocal}
                 >
                   {discovering ? "导入中…" : "导入本机"}
@@ -197,7 +197,7 @@ export function AntigravityAccountRow({
               )}
               <button
                 type="button"
-                className={`mg-link-btn ml-0.5 ${acc.requiresReauth ? "mg-link-btn-warn" : ""}`}
+                className="mg-pill ml-0.5"
                 onClick={() => onOAuthAuthorize(acc.email)}
               >
                 {acc.requiresReauth ? "重新授权" : "官方授权"}
@@ -206,7 +206,7 @@ export function AntigravityAccountRow({
           ) : acc.requiresReauth ? (
             <button
               type="button"
-              className="mg-link-btn mg-link-btn-warn ml-0.5"
+              className="mg-pill ml-0.5"
               onClick={() => onOAuthAuthorize(acc.email)}
             >
               重新授权
@@ -215,7 +215,7 @@ export function AntigravityAccountRow({
             <button
               type="button"
               disabled={isSwitching || !acc.enabled}
-              className={`mg-link-btn ml-0.5 ${acc.isActive ? "mg-link-btn-active" : ""}`}
+              className={`mg-pill ml-0.5 ${acc.isActive ? "mg-pill-primary" : ""}`}
               onClick={() => onSwitch(acc)}
             >
               {isSwitching ? "切换中…" : acc.isActive ? "活跃中" : "切换"}

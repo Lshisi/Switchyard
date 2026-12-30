@@ -255,53 +255,6 @@ html.tray-mode #root {
   background: color-mix(in srgb, var(--red) 22%, transparent);
 }
 
-.mg-link-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-2);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-
-.mg-link-btn:hover {
-  background: var(--pill);
-  color: var(--fg);
-}
-
-.mg-link-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.mg-link-btn-active {
-  color: var(--green);
-  font-weight: 600;
-}
-
-.mg-link-btn-active:hover {
-  background: var(--green-soft);
-  color: var(--green);
-}
-
-.mg-link-btn-warn {
-  color: var(--amber);
-}
-
-.mg-link-btn-warn:hover {
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-
 .mg-icon-btn {
   width: 25px;
   height: 25px;
