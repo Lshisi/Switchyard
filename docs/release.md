@@ -21,13 +21,16 @@ All **4** version locations must stay in lockstep:
 ## GitHub Actions Pipelines
 
 - **`.github/workflows/release.yml`** (triggered by pushing tag `v*` or `workflow_dispatch`):
-  - `build-macos`: builds both `aarch64-apple-darwin` and `x86_64-apple-darwin` (runs `cargo test --release` inside `aarch64` before `tauri build` to reuse compiled dependencies), collects `.dmg`, and packages `Switchyard_${VER}_${arch_label}.app.tar.gz` for macOS self-updates.
+  - `build-macos`: runs on a **single** `macos-latest` runner to minimize arm64 runner-queue contention, executes `cargo test --release` for `aarch64-apple-darwin`, sequentially builds `aarch64-apple-darwin` and `x86_64-apple-darwin`, collects `.dmg` installers, and packages `Switchyard_${VER}_{aarch64,x64}.app.tar.gz` for macOS self-updates.
   - `build-windows`: runs `cargo test --release` and builds x64 NSIS (`*-setup.exe`) and MSI (`*.msi`) installers on a single `windows-latest` runner.
   - `publish`: waits for `build-macos` and `build-windows`, generates `SHA256SUMS.txt` over all artifacts, and publishes the GitHub Release.
-  - Total release runners: 2 `macos-latest` + 1 `windows-latest` (+ lightweight `ubuntu-latest` publish).
+  - Total release runners: 1 `macos-latest` + 1 `windows-latest` (+ lightweight `ubuntu-latest` publish). Includes `CARGO_NET_RETRY=5` and 3-attempt `pnpm install` retries.
+- **`.github/workflows/auto-retry-release.yml`** (triggered by `workflow_run` when `Release Switchyard` completes with `failure` or `cancelled`):
+  - Runs on `ubuntu-latest` with `permissions: actions: write, checks: read, contents: read` and inspects job annotations to distinguish hosted-runner acquisition failures (`The job was not acquired by Runner`), transient step failures, and manual user cancellations.
+  - Never retries manual cancellations; auto-reruns failed jobs via `POST /actions/runs/{id}/rerun-failed-jobs` (reusing already-succeeded platform artifacts) up to 4 total attempts for runner acquisition failures (30s/60s/90s backoff) and up to 2 total attempts for general job failures, monitoring until completion so multi-attempt retries work even under `GITHUB_TOKEN` recursion rules.
 - **`.github/workflows/ci-cache.yml`** (triggered by pushes to `main` touching `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, or workflow files):
   - Runs a lightweight `ubuntu-latest` `check` job first and skips warming automatically if `HEAD` already carries a `v*` release tag or if only Switchyard's own version metadata changed (preventing macOS runner contention with `release.yml`).
-  - Otherwise pre-compiles release dependencies into `swatinem/rust-cache` under `shared-key: release-${target}` so tag builds restore warm caches (`save-if: "false"` in `release.yml`).
+  - Otherwise pre-compiles release dependencies into `swatinem/rust-cache` under `shared-key: release-macos-universal` (single macOS runner for both `aarch64` + `x64`) and `release-x86_64-pc-windows-msvc` so tag builds restore warm caches (`save-if: "false"` in `release.yml`).
 
 ## Self-Updater Asset Naming Contract
 

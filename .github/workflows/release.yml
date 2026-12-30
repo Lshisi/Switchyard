@@ -17,19 +17,13 @@ permissions:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "5"
 
 jobs:
   build-macos:
-    name: Build macOS (${{ matrix.arch_label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch_label: aarch64
-          - target: x86_64-apple-darwin
-            arch_label: x64
+    name: Build macOS (aarch64 + x64)
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,24 +39,36 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Setup Rust toolchain (${{ matrix.arch_label }})
+      - name: Setup Rust toolchain (Apple Silicon + Intel)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Restore Rust release dependency cache from main
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-          shared-key: "release-${{ matrix.target }}"
+          shared-key: "release-macos-universal"
           save-if: "false"
 
       - name: Install frontend dependencies & build dist
-        run: pnpm install --frozen-lockfile && pnpm build
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if pnpm install --frozen-lockfile; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "pnpm install failed (attempt $attempt/3), retrying in $((attempt * 10))s..."
+            sleep $((attempt * 10))
+          done
+          pnpm build
 
       - name: Run Rust unit tests (macOS)
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --manifest-path src-tauri/Cargo.toml --release --target ${{ matrix.target }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release --target aarch64-apple-darwin
 
       - name: Configure optional Apple signing environment
         shell: bash
@@ -87,8 +93,11 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Build macOS (${{ matrix.arch_label }})
-        run: pnpm tauri build --target ${{ matrix.target }}
+      - name: Build macOS Apple Silicon (aarch64)
+        run: pnpm tauri build --target aarch64-apple-darwin
+
+      - name: Build macOS Intel (x64)
+        run: pnpm tauri build --target x86_64-apple-darwin
 
       - name: Package macOS self-update .app.tar.gz and collect artifacts
         shell: bash
@@ -96,26 +105,35 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
 
-          find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; || true
+          for PAIR in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x64"; do
+            TARGET="${PAIR%%:*}"
+            ARCH_LABEL="${PAIR##*:}"
+            BUNDLE_DIR="src-tauri/target/${TARGET}/release/bundle"
 
-          APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' | head -n 1)
-          if [ -n "$APP_PATH" ]; then
-            TAR_NAME="Switchyard_${VER}_${{ matrix.arch_label }}.app.tar.gz"
-            tar -czf "release-assets/$TAR_NAME" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
-          fi
+            find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; || true
+
+            APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' | head -n 1)
+            if [ -n "$APP_PATH" ]; then
+              TAR_NAME="Switchyard_${VER}_${ARCH_LABEL}.app.tar.gz"
+              tar -czf "release-assets/$TAR_NAME" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+            fi
+          done
+
+          test -f "release-assets/Switchyard_${VER}_aarch64.app.tar.gz"
+          test -f "release-assets/Switchyard_${VER}_x64.app.tar.gz"
           ls -lh release-assets/
 
-      - name: Upload macOS (${{ matrix.arch_label }}) build artifacts
+      - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: assets-macos-${{ matrix.arch_label }}
+          name: assets-macos
           path: release-assets/*
 
   build-windows:
     name: Build Windows (x64)
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -151,7 +169,19 @@ jobs:
           save-if: "false"
 
       - name: Install frontend dependencies & build dist
-        run: pnpm install --frozen-lockfile && pnpm build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            pnpm install --frozen-lockfile
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit $LASTEXITCODE }
+            $wait = $attempt * 10
+            Write-Host "pnpm install failed (attempt $attempt/3), retrying in ${wait}s..."
+            Start-Sleep -Seconds $wait
+          }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust unit tests (Windows)
         run: cargo test --manifest-path src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc
@@ -177,6 +207,7 @@ jobs:
   publish:
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
