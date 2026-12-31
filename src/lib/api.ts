@@ -5,6 +5,7 @@ import type {
   AccountSummary,
   AccountWarmupStatus,
   AgyCliStatus,
+  AntigravityAccountWarmupStatus,
   AppSettings,
   ApplyProviderResult,
   BootstrapPayload,
@@ -204,6 +205,14 @@ export const api = {
     invoke<AccountWarmupStatus[]>("evaluate_codex_warmup_status"),
   runCodexWarmupNow: (accountId?: string) =>
     invoke<WarmupRunOutcome[]>("run_codex_warmup_now", {
+      accountId: accountId ?? null,
+    }),
+  evaluateAntigravityWarmupStatus: () =>
+    invoke<AntigravityAccountWarmupStatus[]>(
+      "evaluate_antigravity_warmup_status",
+    ),
+  runAntigravityWarmupNow: (accountId?: string) =>
+    invoke<WarmupRunOutcome[]>("run_antigravity_warmup_now", {
       accountId: accountId ?? null,
     }),
   suggestImportDir: (source: "magpie" | "cockpit_tools") =>

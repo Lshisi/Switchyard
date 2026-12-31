@@ -256,6 +256,8 @@ pub fn run() {
             commands::system::list_operation_logs,
             commands::warmup::evaluate_codex_warmup_status,
             commands::warmup::run_codex_warmup_now,
+            commands::warmup::evaluate_antigravity_warmup_status,
+            commands::warmup::run_antigravity_warmup_now,
             commands::system::suggest_import_dir,
             commands::system::preview_external_import,
             commands::system::commit_external_import,

@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use crate::adapters::antigravity::warmup::AntigravityQuotaFamily;
 use crate::adapters::codex::auth_store::{write_codex_auth_at, CodexCredentialBlob};
 use crate::adapters::codex::oauth::{codex_client_version, codex_user_agent, CODEX_ORIGINATOR};
 use crate::adapters::codex::pelican::resolve_official_codex_cli;
@@ -23,8 +24,10 @@ pub const WARM_RETRY_BASE_SECS: i64 = 15 * 60;
 pub const WARM_RETRY_MAX_SECS: i64 = 4 * 3600;
 const DAILY_SLACK_SECS: i64 = 30 * 60;
 const WARM_IDLE_SLACK_SECS: i64 = 10 * 60;
+const WEEKLY_IDLE_SLACK_SECS: i64 = 15 * 60;
 const RESET_MATCH_TOLERANCE_SECS: i64 = 120;
 pub const FIVE_HOURS_SECS: i64 = 5 * 3600;
+pub const SEVEN_DAYS_SECS: i64 = 7 * 24 * 3600;
 const WARMUP_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const WARMUP_CLI_TIMEOUT: Duration = Duration::from_secs(45);
 const WARMUP_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -425,6 +428,548 @@ fn is_window_idle(remaining_pct: Option<i32>, reset_at_iso: Option<&str>, now_ut
         .signed_duration_since(now_utc)
         .num_seconds();
     until_reset_secs <= 0 || until_reset_secs >= FIVE_HOURS_SECS - WARM_IDLE_SLACK_SECS
+}
+
+fn is_weekly_window_idle(
+    remaining_pct: Option<i32>,
+    reset_at_iso: Option<&str>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let Some(rem) = remaining_pct else {
+        return false;
+    };
+    if rem < 100 {
+        return false;
+    }
+    let Some(iso) = reset_at_iso else {
+        return true;
+    };
+    let Ok(reset_dt) = DateTime::parse_from_rfc3339(iso) else {
+        return true;
+    };
+    let until_reset_secs = reset_dt
+        .with_timezone(&Utc)
+        .signed_duration_since(now_utc)
+        .num_seconds();
+    until_reset_secs <= 0 || until_reset_secs >= SEVEN_DAYS_SECS - WEEKLY_IDLE_SLACK_SECS
+}
+
+/// Checks whether a previous warmup already covers the current reset window,
+/// including Google Antigravity's case where full idle buckets omit `resetTime`.
+fn already_warmed_in_cycle(
+    prev: Option<&WarmupWindowRecord>,
+    current_reset_iso: Option<&str>,
+    cycle_secs: i64,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let Some(record) = prev else {
+        return false;
+    };
+    let Some(warmed_iso) = record.warmed_at.as_deref() else {
+        return false;
+    };
+    match (record.last_resets_at.as_deref(), current_reset_iso) {
+        (Some(prev_reset), Some(cur_reset)) => same_reset_window(Some(prev_reset), Some(cur_reset)),
+        (Some(prev_reset), None) => !is_prev_reset_expired(Some(prev_reset), now_utc),
+        (None, _) => DateTime::parse_from_rfc3339(warmed_iso).is_ok_and(|warmed_dt| {
+            now_utc
+                .signed_duration_since(warmed_dt.with_timezone(&Utc))
+                .num_seconds()
+                < cycle_secs + RESET_MATCH_TOLERANCE_SECS
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityFamilyQuota {
+    pub h5_remaining_percent: Option<i32>,
+    pub h5_reset_at: Option<String>,
+    pub weekly_remaining_percent: Option<i32>,
+    pub weekly_reset_at: Option<String>,
+}
+
+impl AntigravityFamilyQuota {
+    pub fn has_any_quota(&self) -> bool {
+        self.h5_remaining_percent.is_some() || self.weekly_remaining_percent.is_some()
+    }
+}
+
+/// Extracts 5h & weekly quota buckets for a specific Antigravity quota family (`Gemini` or `Claude / GPT`).
+pub fn extract_antigravity_family_quota(
+    account: &AccountSummary,
+    family: AntigravityQuotaFamily,
+) -> AntigravityFamilyQuota {
+    let mut out = AntigravityFamilyQuota::default();
+    for g in &account.quota_groups {
+        let lower = g.group_name.to_ascii_lowercase();
+        let group_family = if lower.contains("claude") || lower.contains("gpt") {
+            AntigravityQuotaFamily::Claude
+        } else {
+            AntigravityQuotaFamily::Gemini
+        };
+        if group_family != family {
+            continue;
+        }
+        if lower.contains("5h") {
+            out.h5_remaining_percent = Some(g.remaining_percent);
+            out.h5_reset_at = g.reset_at.clone();
+        } else if lower.contains("周") || lower.contains("week") {
+            out.weekly_remaining_percent = Some(g.remaining_percent);
+            out.weekly_reset_at = g.reset_at.clone();
+        } else if out.h5_remaining_percent.is_none() {
+            out.h5_remaining_percent = Some(g.remaining_percent);
+            out.h5_reset_at = g.reset_at.clone();
+        }
+    }
+    out
+}
+
+pub fn antigravity_target_families(target_group: &str) -> Vec<AntigravityQuotaFamily> {
+    match target_group.trim().to_ascii_lowercase().as_str() {
+        "claude" => vec![AntigravityQuotaFamily::Claude],
+        "both" => vec![AntigravityQuotaFamily::Gemini, AntigravityQuotaFamily::Claude],
+        _ => vec![AntigravityQuotaFamily::Gemini],
+    }
+}
+
+pub fn antigravity_window_state_key(family: AntigravityQuotaFamily, is_weekly: bool) -> String {
+    let period = if is_weekly { "weekly" } else { "5h" };
+    format!("agy:{}:{period}", family.key())
+}
+
+pub fn parse_antigravity_window_token(token: &str) -> Option<(AntigravityQuotaFamily, bool)> {
+    let (fam_str, period_str) = token.split_once(':')?;
+    let family = match fam_str {
+        "gemini" => AntigravityQuotaFamily::Gemini,
+        "claude" => AntigravityQuotaFamily::Claude,
+        _ => return None,
+    };
+    let is_weekly = match period_str {
+        "weekly" => true,
+        "5h" => false,
+        _ => return None,
+    };
+    Some((family, is_weekly))
+}
+
+/// Rotates Antigravity accounts so the currently active usable account sits at index 0.
+pub fn order_antigravity_accounts_for_warmup(
+    mut accounts: Vec<AccountSummary>,
+) -> Vec<AccountSummary> {
+    if let Some(active_pos) = accounts.iter().position(|a| {
+        a.is_active && a.enabled && a.has_oauth_credential && !a.requires_reauth
+    }) {
+        accounts.rotate_left(active_pos);
+    }
+    accounts
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AntigravityWarmupChainContext {
+    pub is_primary: bool,
+    pub prev_gemini_used_percent: Option<i32>,
+    pub prev_gemini_weekly_exhausted: bool,
+    pub prev_claude_used_percent: Option<i32>,
+    pub prev_claude_weekly_exhausted: bool,
+}
+
+impl AntigravityWarmupChainContext {
+    pub const fn primary() -> Self {
+        Self {
+            is_primary: true,
+            prev_gemini_used_percent: None,
+            prev_gemini_weekly_exhausted: false,
+            prev_claude_used_percent: None,
+            prev_claude_weekly_exhausted: false,
+        }
+    }
+
+    pub const fn for_family(self, family: AntigravityQuotaFamily) -> WarmupChainContext {
+        if self.is_primary {
+            return WarmupChainContext::primary();
+        }
+        match family {
+            AntigravityQuotaFamily::Gemini => WarmupChainContext {
+                is_primary: false,
+                prev_used_percent: self.prev_gemini_used_percent,
+                prev_weekly_exhausted: self.prev_gemini_weekly_exhausted,
+            },
+            AntigravityQuotaFamily::Claude => WarmupChainContext {
+                is_primary: false,
+                prev_used_percent: self.prev_claude_used_percent,
+                prev_weekly_exhausted: self.prev_claude_weekly_exhausted,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AntigravityWarmupChainTracker {
+    seen_usable: usize,
+    prev_gemini_used: Option<i32>,
+    prev_gemini_weekly_exhausted: bool,
+    prev_claude_used: Option<i32>,
+    prev_claude_weekly_exhausted: bool,
+}
+
+impl AntigravityWarmupChainTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn context_and_advance(&mut self, account: &AccountSummary) -> AntigravityWarmupChainContext {
+        let usable = account.enabled && account.has_oauth_credential && !account.requires_reauth;
+        if !usable {
+            return AntigravityWarmupChainContext::primary();
+        }
+
+        let is_primary = self.seen_usable == 0;
+        let ctx = AntigravityWarmupChainContext {
+            is_primary,
+            prev_gemini_used_percent: if is_primary { None } else { self.prev_gemini_used },
+            prev_gemini_weekly_exhausted: !is_primary && self.prev_gemini_weekly_exhausted,
+            prev_claude_used_percent: if is_primary { None } else { self.prev_claude_used },
+            prev_claude_weekly_exhausted: !is_primary && self.prev_claude_weekly_exhausted,
+        };
+
+        let gemini_q = extract_antigravity_family_quota(account, AntigravityQuotaFamily::Gemini);
+        let claude_q = extract_antigravity_family_quota(account, AntigravityQuotaFamily::Claude);
+
+        self.seen_usable += 1;
+        self.prev_gemini_used = gemini_q
+            .h5_remaining_percent
+            .map(|rem| (100 - rem).clamp(0, 100));
+        self.prev_gemini_weekly_exhausted = gemini_q
+            .weekly_remaining_percent
+            .is_some_and(|rem| rem <= 0);
+        self.prev_claude_used = claude_q
+            .h5_remaining_percent
+            .map(|rem| (100 - rem).clamp(0, 100));
+        self.prev_claude_weekly_exhausted = claude_q
+            .weekly_remaining_percent
+            .is_some_and(|rem| rem <= 0);
+
+        ctx
+    }
+}
+
+/// Evaluates whether a single Antigravity quota family (`Gemini` or `Claude / GPT`) for `account`
+/// is due for warmup at `now_utc`, supporting:
+/// 1) Scheduled / Reset Warmup (`settings.antigravity_warmup_enabled`):
+///    - `"on_reset"`: 5h window idle/reset warmup
+///    - `"weekly_reset"`: weekly window idle/reset-boundary warmup
+///    - `"daily"`: daily scheduled HH:MM warmup
+///
+///    Scoped independently by `settings.antigravity_warmup_scope` (`"active_only"` or `"all"`).
+/// 2) Independent Multi-Account Relay (`settings.antigravity_warmup_relay_enabled`):
+///    Triggers non-primary idle accounts when the preceding usable account's 5h consumption for
+///    the same family reaches `settings.antigravity_warmup_chain_threshold` (or its weekly quota
+///    is exhausted).
+pub fn evaluate_antigravity_family_warmup(
+    account: &AccountSummary,
+    settings: &AppSettings,
+    family: AntigravityQuotaFamily,
+    prev_5h: Option<&WarmupWindowRecord>,
+    prev_weekly: Option<&WarmupWindowRecord>,
+    chain: WarmupChainContext,
+    now_utc: DateTime<Utc>,
+) -> WarmupDecision {
+    if !account.enabled || !account.has_oauth_credential || account.requires_reauth {
+        return WarmupDecision {
+            should_warmup: false,
+            reason: "账号未启用或登录态失效".to_owned(),
+            daily_key: None,
+            windows: Vec::new(),
+        };
+    }
+
+    let quota = extract_antigravity_family_quota(account, family);
+    if !quota.has_any_quota() {
+        return WarmupDecision {
+            should_warmup: false,
+            reason: "尚未读取额度，请先刷新额度".to_owned(),
+            daily_key: None,
+            windows: Vec::new(),
+        };
+    }
+
+    let h5_rem = quota.h5_remaining_percent;
+    let wk_rem = quota.weekly_remaining_percent;
+    if h5_rem == Some(0) || wk_rem == Some(0) {
+        return WarmupDecision {
+            should_warmup: false,
+            reason: "套餐额度已耗尽，已跳过防误扣 AI Credits".to_owned(),
+            daily_key: None,
+            windows: Vec::new(),
+        };
+    }
+
+    let mode = settings.antigravity_warmup_mode.trim().to_ascii_lowercase();
+    let is_weekly_mode = mode == "weekly_reset";
+    let is_daily_mode = mode == "daily";
+    let scope_all = settings.antigravity_warmup_scope.eq_ignore_ascii_case("all");
+    let in_scheduled_scope = settings.antigravity_warmup_enabled && (scope_all || chain.is_primary);
+    let in_relay_scope = settings.antigravity_warmup_relay_enabled && !chain.is_primary;
+
+    let check_guard = |prev: Option<&WarmupWindowRecord>| -> Option<String> {
+        let p = prev?;
+        if p.window_absent {
+            return Some("该账号不包含此额度窗口".to_owned());
+        }
+        let prev_expired = is_prev_reset_expired(p.last_resets_at.as_deref(), now_utc);
+        if p.failed_count >= WARM_MAX_TRIES && !prev_expired {
+            return Some("本周期失败已达上限（3 次），等待下一次重置".to_owned());
+        }
+        if let Some(ref retry_iso) = p.next_retry_at {
+            if let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_iso) {
+                if now_utc < retry_at.with_timezone(&Utc) {
+                    return Some("处于退避等待期".to_owned());
+                }
+            }
+        }
+        None
+    };
+
+    // 1. Independent Scheduled / Reset Warmup
+    let scheduled_wait_reason: Option<String> = if in_scheduled_scope {
+        if is_weekly_mode {
+            if let Some(blocked) = check_guard(prev_weekly) {
+                Some(blocked)
+            } else if wk_rem.is_none() {
+                Some("该组未返回周额度窗口".to_owned())
+            } else {
+                let wk_reset_at = quota.weekly_reset_at.as_deref();
+                let weekly_idle = is_weekly_window_idle(wk_rem, wk_reset_at, now_utc);
+                let boundary_crossed = prev_weekly.is_some_and(|p| {
+                    p.last_resets_at.is_some()
+                        && is_prev_reset_expired(p.last_resets_at.as_deref(), now_utc)
+                        && wk_rem == Some(100)
+                });
+                let already_warmed_weekly = already_warmed_in_cycle(
+                    prev_weekly,
+                    wk_reset_at,
+                    SEVEN_DAYS_SECS,
+                    now_utc,
+                );
+                if !weekly_idle && !boundary_crossed {
+                    Some("周窗口已激活运行中".to_owned())
+                } else if already_warmed_weekly {
+                    Some("本周周期已预热，无需重复发送".to_owned())
+                } else {
+                    return WarmupDecision {
+                        should_warmup: true,
+                        reason: "检测到周额度空闲/已重置，执行周限预热".to_owned(),
+                        daily_key: None,
+                        windows: vec![format!("{}:weekly", family.key())],
+                    };
+                }
+            }
+        } else if let Some(blocked) = check_guard(prev_5h) {
+            Some(blocked)
+        } else {
+            let h5_reset_at = quota.h5_reset_at.as_deref();
+            let window_idle = is_window_idle(h5_rem, h5_reset_at, now_utc);
+            if !window_idle {
+                Some("5h 窗口已激活运行中".to_owned())
+            } else {
+                let already_warmed_5h = already_warmed_in_cycle(
+                    prev_5h,
+                    h5_reset_at,
+                    FIVE_HOURS_SECS,
+                    now_utc,
+                );
+                if is_daily_mode {
+                    let daily_time = settings.antigravity_warmup_daily_time.trim();
+                    let daily_key = compute_due_daily_key(daily_time, now_utc);
+                    let already_ran_daily = daily_key.as_deref().is_some_and(|dk| {
+                        prev_5h.and_then(|p| p.last_daily_key.as_deref()) == Some(dk)
+                    });
+                    if let Some(dk) = daily_key {
+                        if !already_ran_daily && !already_warmed_5h {
+                            return WarmupDecision {
+                                should_warmup: true,
+                                reason: format!("命中每日定时开窗 ({daily_time})"),
+                                daily_key: Some(dk),
+                                windows: vec![format!("{}:5h", family.key())],
+                            };
+                        }
+                    }
+                    if already_warmed_5h || already_ran_daily {
+                        Some("本周期已预热，无需重复发送".to_owned())
+                    } else if !daily_time.is_empty() {
+                        Some(describe_daily_wait_reason(daily_time, prev_5h, now_utc))
+                    } else {
+                        Some("未配置每日定时时间".to_owned())
+                    }
+                } else if !already_warmed_5h {
+                    return WarmupDecision {
+                        should_warmup: true,
+                        reason: "检测到空闲/已重置窗口，执行开窗预热".to_owned(),
+                        daily_key: None,
+                        windows: vec![format!("{}:5h", family.key())],
+                    };
+                } else {
+                    Some("本周期已预热，无需重复发送".to_owned())
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    // 2. Independent Multi-Account Relay Warmup (always targets idle 5h window on standby)
+    let relay_wait_reason: Option<String> = if in_relay_scope {
+        if let Some(blocked) = check_guard(prev_5h) {
+            Some(blocked)
+        } else {
+            let h5_reset_at = quota.h5_reset_at.as_deref();
+            let window_idle = is_window_idle(h5_rem, h5_reset_at, now_utc);
+            if !window_idle {
+                Some("5h 窗口已激活运行中".to_owned())
+            } else {
+                let already_warmed_5h = already_warmed_in_cycle(
+                    prev_5h,
+                    h5_reset_at,
+                    FIVE_HOURS_SECS,
+                    now_utc,
+                );
+                let threshold = settings.antigravity_warmup_chain_threshold.clamp(1, 100) as i32;
+                let threshold_met = chain.prev_weekly_exhausted
+                    || chain.prev_used_percent.is_some_and(|used| used >= threshold);
+                if threshold_met {
+                    if !already_warmed_5h {
+                        let reason = if chain.prev_weekly_exhausted {
+                            "前置账号周额度已耗尽，执行接力预热".to_owned()
+                        } else if let Some(used) = chain.prev_used_percent {
+                            format!(
+                                "前置账号 5h 已用 {used}%（达 {threshold}% 阈值），执行接力预热"
+                            )
+                        } else {
+                            format!("前置账号消耗已达 {threshold}% 阈值，执行接力预热")
+                        };
+                        return WarmupDecision {
+                            should_warmup: true,
+                            reason,
+                            daily_key: None,
+                            windows: vec![format!("{}:5h", family.key())],
+                        };
+                    }
+                    Some("本周期已预热，无需重复发送".to_owned())
+                } else {
+                    Some(match chain.prev_used_percent {
+                        Some(used) => format!(
+                            "等待前置账号 5h 消耗达到 {threshold}%（当前已用 {used}%，剩 {}%）",
+                            (100 - used).clamp(0, 100)
+                        ),
+                        None => format!("等待前置账号 5h 消耗达到 {threshold}% 阈值后接力"),
+                    })
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let reason = match (scheduled_wait_reason, relay_wait_reason) {
+        (Some(sched), Some(relay)) if sched == relay => sched,
+        (Some(sched), Some(relay)) => format!("{sched}；{relay}"),
+        (Some(sched), None) => sched,
+        (None, Some(relay)) => relay,
+        (None, None) => {
+            if !settings.antigravity_warmup_enabled && !settings.antigravity_warmup_relay_enabled {
+                "定时预热与多号接力均未开启".to_owned()
+            } else if settings.antigravity_warmup_enabled && !chain.is_primary {
+                "定时预热仅对当前活跃号生效，多号接力未开启".to_owned()
+            } else {
+                "主号未开启定时预热（多号接力仅作用于后续备用号）".to_owned()
+            }
+        }
+    };
+
+    WarmupDecision {
+        should_warmup: false,
+        reason,
+        daily_key: None,
+        windows: Vec::new(),
+    }
+}
+
+/// Evaluates all configured Antigravity target quota families (`gemini`, `claude`, or `both`)
+/// and combines them into a single account-level `WarmupDecision`.
+pub fn evaluate_antigravity_warmup<F>(
+    account: &AccountSummary,
+    settings: &AppSettings,
+    chain: AntigravityWarmupChainContext,
+    now_utc: DateTime<Utc>,
+    mut get_window_state: F,
+) -> WarmupDecision
+where
+    F: FnMut(AntigravityQuotaFamily, bool) -> Option<WarmupWindowRecord>,
+{
+    let families = antigravity_target_families(&settings.antigravity_warmup_target_group);
+    let multi = families.len() > 1;
+    let mut due_windows = Vec::new();
+    let mut due_reasons = Vec::new();
+    let mut wait_reasons = Vec::new();
+    let mut daily_key: Option<String> = None;
+
+    for family in families {
+        let prev_5h = get_window_state(family, false);
+        let prev_weekly = get_window_state(family, true);
+        let dec = evaluate_antigravity_family_warmup(
+            account,
+            settings,
+            family,
+            prev_5h.as_ref(),
+            prev_weekly.as_ref(),
+            chain.for_family(family),
+            now_utc,
+        );
+        if dec.should_warmup {
+            due_windows.extend(dec.windows);
+            if daily_key.is_none() {
+                daily_key = dec.daily_key;
+            }
+            let labeled = if multi {
+                format!("{}: {}", family.display_name(), dec.reason)
+            } else {
+                dec.reason
+            };
+            due_reasons.push(labeled);
+        } else {
+            wait_reasons.push((family.display_name(), dec.reason));
+        }
+    }
+
+    if !due_windows.is_empty() {
+        return WarmupDecision {
+            should_warmup: true,
+            reason: due_reasons.join("；"),
+            daily_key,
+            windows: due_windows,
+        };
+    }
+
+    let combined_wait = if wait_reasons.is_empty() {
+        "定时预热与多号接力均未开启".to_owned()
+    } else if wait_reasons.len() == 1
+        || wait_reasons.iter().all(|(_, r)| r == &wait_reasons[0].1)
+    {
+        wait_reasons[0].1.clone()
+    } else {
+        wait_reasons
+            .into_iter()
+            .map(|(label, r)| format!("{label}: {r}"))
+            .collect::<Vec<_>>()
+            .join("；")
+    };
+
+    WarmupDecision {
+        should_warmup: false,
+        reason: combined_wait,
+        daily_key: None,
+        windows: Vec::new(),
+    }
 }
 
 fn compute_due_daily_key(daily_hhmm: &str, now_utc: DateTime<Utc>) -> Option<String> {
@@ -1406,5 +1951,277 @@ mod tests {
         assert!(is_window_idle(Some(100), Some(&expired), now));
         // Any usage (< 100% remaining) -> NOT idle
         assert!(!is_window_idle(Some(99), Some(&floating), now));
+    }
+
+    fn sample_antigravity_account(
+        id: &str,
+        g5: Option<(i32, Option<String>)>,
+        gw: Option<(i32, Option<String>)>,
+        c5: Option<(i32, Option<String>)>,
+        cw: Option<(i32, Option<String>)>,
+    ) -> AccountSummary {
+        use crate::models::QuotaGroupSummary;
+        let collected = Utc::now().to_rfc3339();
+        let mut groups = Vec::new();
+        if let Some((pct, reset)) = g5 {
+            groups.push(QuotaGroupSummary {
+                group_name: "Gemini · 5h".to_owned(),
+                remaining_percent: pct,
+                reset_at: reset,
+                collected_at: collected.clone(),
+            });
+        }
+        if let Some((pct, reset)) = gw {
+            groups.push(QuotaGroupSummary {
+                group_name: "Gemini · 周".to_owned(),
+                remaining_percent: pct,
+                reset_at: reset,
+                collected_at: collected.clone(),
+            });
+        }
+        if let Some((pct, reset)) = c5 {
+            groups.push(QuotaGroupSummary {
+                group_name: "Claude / GPT · 5h".to_owned(),
+                remaining_percent: pct,
+                reset_at: reset,
+                collected_at: collected.clone(),
+            });
+        }
+        if let Some((pct, reset)) = cw {
+            groups.push(QuotaGroupSummary {
+                group_name: "Claude / GPT · 周".to_owned(),
+                remaining_percent: pct,
+                reset_at: reset,
+                collected_at: collected,
+            });
+        }
+        AccountSummary {
+            id: id.to_owned(),
+            platform: PlatformKind::AntigravityDesktop,
+            canonical_identity: format!("{id}@example.test"),
+            display_name: format!("{id}@example.test"),
+            email: format!("{id}@example.test"),
+            note: None,
+            has_password: false,
+            has_2fa: false,
+            has_sensitive_note: false,
+            has_oauth_credential: true,
+            is_active: false,
+            plan_type: None,
+            token_generation: 1,
+            requires_reauth: false,
+            reauth_reason: None,
+            enabled: true,
+            last_checked_at: None,
+            created_at: "2026-12-24T00:00:00Z".to_owned(),
+            quota: None,
+            quota_groups: groups,
+        }
+    }
+
+    #[test]
+    fn antigravity_5h_on_reset_should_warm_and_deduplicate_empty_reset_time() {
+        let now = Utc::now();
+        let acc = sample_antigravity_account("ag1", Some((100, None)), Some((100, None)), None, None);
+        let settings = AppSettings {
+            antigravity_warmup_enabled: true,
+            antigravity_warmup_mode: "on_reset".to_owned(),
+            antigravity_warmup_target_group: "gemini".to_owned(),
+            ..AppSettings::default()
+        };
+
+        let first = evaluate_antigravity_warmup(
+            &acc,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, _| None,
+        );
+        assert!(first.should_warmup);
+        assert_eq!(first.windows, vec!["gemini:5h"]);
+
+        // After warmup when upstream still omits resetTime: must NOT double-warm within 5h+2m.
+        let prev_recent = WarmupWindowRecord {
+            account_id: acc.id.clone(),
+            window_name: "agy:gemini:5h".to_owned(),
+            warmed_at: Some((now - chrono::Duration::minutes(30)).to_rfc3339()),
+            last_resets_at: None,
+            ..WarmupWindowRecord::default()
+        };
+        let dedup = evaluate_antigravity_warmup(
+            &acc,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, is_weekly| if is_weekly { None } else { Some(prev_recent.clone()) },
+        );
+        assert!(!dedup.should_warmup);
+        assert!(dedup.reason.contains("无需重复"));
+
+        // Even if upstream later populates a fresh resetTime within the same 5h window: still deduped.
+        let acc_with_ts = sample_antigravity_account(
+            "ag1",
+            Some((100, Some((now + chrono::Duration::minutes(295)).to_rfc3339()))),
+            Some((100, None)),
+            None,
+            None,
+        );
+        let dedup_new_ts = evaluate_antigravity_warmup(
+            &acc_with_ts,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, is_weekly| if is_weekly { None } else { Some(prev_recent.clone()) },
+        );
+        assert!(!dedup_new_ts.should_warmup);
+
+        // Once 5h+2m passes, empty resetTime must NOT block the next cycle.
+        let prev_old = WarmupWindowRecord {
+            warmed_at: Some((now - chrono::Duration::minutes(305)).to_rfc3339()),
+            ..prev_recent
+        };
+        let next_cycle = evaluate_antigravity_warmup(
+            &acc,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, is_weekly| if is_weekly { None } else { Some(prev_old.clone()) },
+        );
+        assert!(next_cycle.should_warmup);
+    }
+
+    #[test]
+    fn antigravity_weekly_reset_mode_should_wait_while_active_and_trigger_on_boundary_or_idle() {
+        let now = Utc::now();
+        let settings = AppSettings {
+            antigravity_warmup_enabled: true,
+            antigravity_warmup_mode: "weekly_reset".to_owned(),
+            antigravity_warmup_target_group: "gemini".to_owned(),
+            ..AppSettings::default()
+        };
+
+        // 1. Fresh idle weekly bucket (100%, no resetTime yet) -> should warm weekly!
+        let idle_weekly =
+            sample_antigravity_account("ag1", Some((100, None)), Some((100, None)), None, None);
+        let dec_idle = evaluate_antigravity_warmup(
+            &idle_weekly,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, _| None,
+        );
+        assert!(dec_idle.should_warmup);
+        assert_eq!(dec_idle.windows, vec!["gemini:weekly"]);
+
+        // 2. Actively ticking weekly bucket (85% remaining, 4 days left) -> must NOT warm
+        let active_weekly = sample_antigravity_account(
+            "ag1",
+            Some((100, None)),
+            Some((85, Some((now + chrono::Duration::days(4)).to_rfc3339()))),
+            None,
+            None,
+        );
+        let dec_active = evaluate_antigravity_warmup(
+            &active_weekly,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, _| None,
+        );
+        assert!(!dec_active.should_warmup);
+        assert!(dec_active.reason.contains("周窗口已激活"));
+
+        // 3. Previously observed weekly boundary has passed and quota recovered to 100% -> triggers!
+        let passed_boundary = WarmupWindowRecord {
+            account_id: "ag1".to_owned(),
+            window_name: "agy:gemini:weekly".to_owned(),
+            last_resets_at: Some((now - chrono::Duration::minutes(5)).to_rfc3339()),
+            warmed_at: Some((now - chrono::Duration::days(7)).to_rfc3339()),
+            ..WarmupWindowRecord::default()
+        };
+        let reset_recovered = sample_antigravity_account(
+            "ag1",
+            Some((100, None)),
+            Some((100, Some((now + chrono::Duration::days(7)).to_rfc3339()))),
+            None,
+            None,
+        );
+        let dec_crossed = evaluate_antigravity_warmup(
+            &reset_recovered,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, is_weekly| if is_weekly { Some(passed_boundary.clone()) } else { None },
+        );
+        assert!(dec_crossed.should_warmup);
+        assert_eq!(dec_crossed.windows, vec!["gemini:weekly"]);
+    }
+
+    #[test]
+    fn antigravity_relay_should_trigger_per_family_independently_of_scheduled_warmup() {
+        let now = Utc::now();
+        let settings = AppSettings {
+            antigravity_warmup_enabled: false,
+            antigravity_warmup_target_group: "both".to_owned(),
+            antigravity_warmup_relay_enabled: true,
+            antigravity_warmup_chain_threshold: 60,
+            ..AppSettings::default()
+        };
+
+        // Primary has used 70% of Gemini 5h (>= 60%), but only 10% of Claude 5h (< 60%).
+        let mut primary = sample_antigravity_account(
+            "primary",
+            Some((30, Some((now + chrono::Duration::hours(3)).to_rfc3339()))),
+            Some((80, Some((now + chrono::Duration::days(5)).to_rfc3339()))),
+            Some((90, Some((now + chrono::Duration::hours(4)).to_rfc3339()))),
+            Some((95, Some((now + chrono::Duration::days(6)).to_rfc3339()))),
+        );
+        primary.is_active = true;
+
+        let standby = sample_antigravity_account(
+            "standby",
+            Some((100, None)),
+            Some((100, None)),
+            Some((100, None)),
+            Some((100, None)),
+        );
+
+        let mut tracker = AntigravityWarmupChainTracker::new();
+        let _ = tracker.context_and_advance(&primary);
+        let standby_ctx = tracker.context_and_advance(&standby);
+
+        let dec = evaluate_antigravity_warmup(&standby, &settings, standby_ctx, now, |_, _| None);
+        assert!(dec.should_warmup);
+        // Only Gemini should relay-warm; Claude predecessor is still below threshold.
+        assert_eq!(dec.windows, vec!["gemini:5h"]);
+        assert!(dec.reason.contains("Gemini"));
+        assert!(dec.reason.contains("70%"));
+    }
+
+    #[test]
+    fn antigravity_warmup_should_skip_when_quota_is_exhausted() {
+        let now = Utc::now();
+        let exhausted = sample_antigravity_account(
+            "ag1",
+            Some((100, None)),
+            Some((0, Some((now + chrono::Duration::days(2)).to_rfc3339()))),
+            None,
+            None,
+        );
+        let settings = AppSettings {
+            antigravity_warmup_enabled: true,
+            antigravity_warmup_mode: "on_reset".to_owned(),
+            antigravity_warmup_target_group: "gemini".to_owned(),
+            ..AppSettings::default()
+        };
+        let dec = evaluate_antigravity_warmup(
+            &exhausted,
+            &settings,
+            AntigravityWarmupChainContext::primary(),
+            now,
+            |_, _| None,
+        );
+        assert!(!dec.should_warmup);
+        assert!(dec.reason.contains("AI Credits"));
     }
 }

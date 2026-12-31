@@ -277,6 +277,22 @@ fn default_warmup_scope() -> String {
     "active_only".to_owned()
 }
 
+fn default_antigravity_warmup_mode() -> String {
+    "on_reset".to_owned()
+}
+
+fn default_antigravity_warmup_daily_time() -> String {
+    "08:30".to_owned()
+}
+
+fn default_antigravity_warmup_target_group() -> String {
+    "gemini".to_owned()
+}
+
+fn default_chain_threshold() -> u32 {
+    50
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -293,6 +309,20 @@ pub struct AppSettings {
     pub codex_warmup_relay_enabled: bool,
     pub codex_warmup_chain_threshold: u32,
     pub codex_warmup_skip_paid_credits: bool,
+    #[serde(default)]
+    pub antigravity_warmup_enabled: bool,
+    #[serde(default = "default_antigravity_warmup_mode")]
+    pub antigravity_warmup_mode: String,
+    #[serde(default = "default_antigravity_warmup_daily_time")]
+    pub antigravity_warmup_daily_time: String,
+    #[serde(default = "default_warmup_scope")]
+    pub antigravity_warmup_scope: String,
+    #[serde(default = "default_antigravity_warmup_target_group")]
+    pub antigravity_warmup_target_group: String,
+    #[serde(default)]
+    pub antigravity_warmup_relay_enabled: bool,
+    #[serde(default = "default_chain_threshold")]
+    pub antigravity_warmup_chain_threshold: u32,
     pub auto_switch_policy: String,
     pub windows_auto_reopen_codex: bool,
     #[serde(default = "default_true")]
@@ -313,6 +343,13 @@ impl Default for AppSettings {
             codex_warmup_relay_enabled: false,
             codex_warmup_chain_threshold: 50,
             codex_warmup_skip_paid_credits: true,
+            antigravity_warmup_enabled: false,
+            antigravity_warmup_mode: default_antigravity_warmup_mode(),
+            antigravity_warmup_daily_time: default_antigravity_warmup_daily_time(),
+            antigravity_warmup_scope: default_warmup_scope(),
+            antigravity_warmup_target_group: default_antigravity_warmup_target_group(),
+            antigravity_warmup_relay_enabled: false,
+            antigravity_warmup_chain_threshold: default_chain_threshold(),
             auto_switch_policy: "notify_only".to_owned(),
             windows_auto_reopen_codex: false,
             auto_check_updates: true,

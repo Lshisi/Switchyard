@@ -183,6 +183,13 @@ export interface AppSettings {
   codexWarmupRelayEnabled: boolean;
   codexWarmupChainThreshold: number;
   codexWarmupSkipPaidCredits: boolean;
+  antigravityWarmupEnabled: boolean;
+  antigravityWarmupMode: "on_reset" | "weekly_reset" | "daily" | string;
+  antigravityWarmupDailyTime: string;
+  antigravityWarmupScope: "active_only" | "all" | string;
+  antigravityWarmupTargetGroup: "gemini" | "claude" | "both" | string;
+  antigravityWarmupRelayEnabled: boolean;
+  antigravityWarmupChainThreshold: number;
   autoSwitchPolicy: "notify_only" | "reload_appserver" | "next_session" | string;
   windowsAutoReopenCodex: boolean;
   autoCheckUpdates: boolean;
@@ -307,6 +314,18 @@ export interface AccountWarmupStatus {
   email: string;
   isActive: boolean;
   hourlyRemainingPercent: number | null;
+  decision: WarmupDecision;
+  lastWarmedAt: string | null;
+}
+
+export interface AntigravityAccountWarmupStatus {
+  accountId: string;
+  email: string;
+  isActive: boolean;
+  geminiH5RemainingPercent: number | null;
+  geminiWeeklyRemainingPercent: number | null;
+  claudeH5RemainingPercent: number | null;
+  claudeWeeklyRemainingPercent: number | null;
   decision: WarmupDecision;
   lastWarmedAt: string | null;
 }

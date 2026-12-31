@@ -562,9 +562,11 @@ export default function App() {
 
             {view === "antigravity" && (
               <AntigravityView
+                settings={data.settings}
                 accounts={data.accounts}
                 masked={masked}
                 clipboardClearSeconds={data.settings.clipboardClearSeconds}
+                onUpdateSettings={handleUpdateSettings}
                 onAccountsChange={(accounts) =>
                   setData((prev) => (prev ? { ...prev, accounts } : prev))
                 }

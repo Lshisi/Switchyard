@@ -1,17 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, LogIn, UserPlus } from "lucide-react";
 import { EmptyState } from "../../components/EmptyState";
+import { SegmentedControl } from "../../components/SegmentedControl";
 import { api } from "../../lib/api";
 import { maskEmail } from "../../lib/format";
-import type { AccountSummary, ConfigBackupRecord } from "../../types/domain";
+import type {
+  AccountSummary,
+  AppSettings,
+  ConfigBackupRecord,
+} from "../../types/domain";
 import { OAuthLoginModal } from "../oauth/OAuthLoginModal";
 import { AgyCliInstallBanner } from "./AgyCliInstallBanner";
 import { AntigravityAccountRow } from "./AntigravityAccountRow";
+import { AntigravityWarmupTab } from "./AntigravityWarmupTab";
 
 interface Props {
+  settings: AppSettings;
   accounts: AccountSummary[];
   masked: boolean;
   clipboardClearSeconds: number;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void | Promise<void>;
   onAccountsChange: (next: AccountSummary[]) => void;
   onBackupsChange: (next: ConfigBackupRecord[]) => void;
   onRefreshLogs: () => void;
@@ -20,11 +28,15 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-/** Antigravity 账号管理视图：直接使用后端实时计算的激活态，与 Codex 保持一致的零闪烁切换体验。 */
+type AntigravitySub = "accounts" | "warmup";
+
+/** Antigravity 账号管理与预热视图：与 Codex 保持一致的子标签结构与零闪烁切换体验。 */
 export function AntigravityView({
+  settings,
   accounts,
   masked,
   clipboardClearSeconds,
+  onUpdateSettings,
   onAccountsChange,
   onBackupsChange,
   onRefreshLogs,
@@ -32,6 +44,7 @@ export function AntigravityView({
   onOpenNotes,
   onNotify,
 }: Props) {
+  const [sub, setSub] = useState<AntigravitySub>("accounts");
   const [oauthModal, setOauthModal] = useState<{
     open: boolean;
     expectedEmail?: string | null;
@@ -202,26 +215,35 @@ export function AntigravityView({
   return (
     <div className="flex-1 flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="section-label">Antigravity 桌面端</span>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={discovering}
-            className="mg-pill"
-            onClick={handleDiscoverLocal}
-          >
-            <Download size={12} />
-            {discovering ? "导入中…" : "导入本机"}
-          </button>
-          <button
-            type="button"
-            className="mg-pill"
-            onClick={() => setOauthModal({ open: true, expectedEmail: null })}
-          >
-            <LogIn size={12} />
-            官方登录
-          </button>
-        </div>
+        <SegmentedControl
+          value={sub}
+          onChange={setSub}
+          options={[
+            { value: "accounts", label: "账号", count: agyAccounts.length },
+            { value: "warmup", label: "预热" },
+          ]}
+        />
+        {sub === "accounts" && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={discovering}
+              className="mg-pill"
+              onClick={handleDiscoverLocal}
+            >
+              <Download size={12} />
+              {discovering ? "导入中…" : "导入本机"}
+            </button>
+            <button
+              type="button"
+              className="mg-pill"
+              onClick={() => setOauthModal({ open: true, expectedEmail: null })}
+            >
+              <LogIn size={12} />
+              官方登录
+            </button>
+          </div>
+        )}
       </div>
 
       <AgyCliInstallBanner
@@ -232,63 +254,79 @@ export function AntigravityView({
         }}
       />
 
-      <div
-        className={`mg-group ${
-          agyAccounts.length === 0 ? "flex-1 flex flex-col" : ""
-        }`}
-      >
-        {agyAccounts.length === 0 ? (
-          <EmptyState
-            icon={<UserPlus size={18} />}
-            title="还没有 Antigravity 账号"
-            description="通过官方无痕登录新增账号，或导入本机 Antigravity 桌面端当前登录的账号，统一管理 5h 与周分组额度、密码与 2FA。"
-            action={
-              <>
-                <button
-                  type="button"
-                  className="mg-pill mg-pill-primary px-3.5"
-                  onClick={() =>
-                    setOauthModal({ open: true, expectedEmail: null })
-                  }
-                >
-                  <LogIn size={13} />
-                  官方登录
-                </button>
-                <button
-                  type="button"
-                  disabled={discovering}
-                  className="mg-pill px-3.5"
-                  onClick={handleDiscoverLocal}
-                >
-                  <Download size={13} />
-                  {discovering ? "导入中…" : "导入本机"}
-                </button>
-              </>
-            }
-          />
-        ) : (
-          agyAccounts.map((acc) => (
-            <AntigravityAccountRow
-              key={acc.id}
-              account={acc}
-              masked={masked}
-              isSwitching={switchingId === acc.id}
-              isRefreshing={refreshingIds.has(acc.id)}
-              discovering={discovering}
-              onToggleEnabled={handleToggleEnabled}
-              onRefreshQuota={handleRefreshQuota}
-              onOpenNotes={onOpenNotes}
-              onLogout={handleLogout}
-              onDelete={handleDelete}
-              onSwitch={handleSwitch}
-              onDiscoverLocal={handleDiscoverLocal}
-              onOAuthAuthorize={(expectedEmail) =>
-                setOauthModal({ open: true, expectedEmail })
+      {sub === "accounts" && (
+        <div
+          className={`mg-group ${
+            agyAccounts.length === 0 ? "flex-1 flex flex-col" : ""
+          }`}
+        >
+          {agyAccounts.length === 0 ? (
+            <EmptyState
+              icon={<UserPlus size={18} />}
+              title="还没有 Antigravity 账号"
+              description="通过官方无痕登录新增账号，或导入本机 Antigravity 桌面端当前登录的账号，统一管理 5h 与周分组额度、密码与 2FA。"
+              action={
+                <>
+                  <button
+                    type="button"
+                    className="mg-pill mg-pill-primary px-3.5"
+                    onClick={() =>
+                      setOauthModal({ open: true, expectedEmail: null })
+                    }
+                  >
+                    <LogIn size={13} />
+                    官方登录
+                  </button>
+                  <button
+                    type="button"
+                    disabled={discovering}
+                    className="mg-pill px-3.5"
+                    onClick={handleDiscoverLocal}
+                  >
+                    <Download size={13} />
+                    {discovering ? "导入中…" : "导入本机"}
+                  </button>
+                </>
               }
             />
-          ))
-        )}
-      </div>
+          ) : (
+            agyAccounts.map((acc) => (
+              <AntigravityAccountRow
+                key={acc.id}
+                account={acc}
+                masked={masked}
+                isSwitching={switchingId === acc.id}
+                isRefreshing={refreshingIds.has(acc.id)}
+                discovering={discovering}
+                onToggleEnabled={handleToggleEnabled}
+                onRefreshQuota={handleRefreshQuota}
+                onOpenNotes={onOpenNotes}
+                onLogout={handleLogout}
+                onDelete={handleDelete}
+                onSwitch={handleSwitch}
+                onDiscoverLocal={handleDiscoverLocal}
+                onOAuthAuthorize={(expectedEmail) =>
+                  setOauthModal({ open: true, expectedEmail })
+                }
+              />
+            ))
+          )}
+        </div>
+      )}
+
+      {sub === "warmup" && (
+        <AntigravityWarmupTab
+          settings={settings}
+          accounts={agyAccounts}
+          masked={masked}
+          onUpdate={onUpdateSettings}
+          onAfterWarmup={() => {
+            onRefreshLogs();
+            onRefreshAll?.();
+          }}
+          onNotify={onNotify}
+        />
+      )}
 
       <OAuthLoginModal
         open={oauthModal.open}

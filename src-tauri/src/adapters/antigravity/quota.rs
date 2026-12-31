@@ -16,10 +16,10 @@ use crate::error::{AppError, AppResult};
 use crate::models::QuotaGroupSummary;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
-const CLI_TOKEN_FILE: &str = "antigravity-oauth-token";
-const CLI_UNIFIED_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
-const CLI_UNIFIED_SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
-const INSTALLATION_ID_FILE: &str = "installation_id";
+pub(crate) const CLI_TOKEN_FILE: &str = "antigravity-oauth-token";
+pub(crate) const CLI_UNIFIED_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
+pub(crate) const CLI_UNIFIED_SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
+pub(crate) const INSTALLATION_ID_FILE: &str = "installation_id";
 
 /// Allows up to 3 isolated `agy usage --json` subprocesses concurrently without saturating the machine.
 static CLI_SLOTS: Semaphore = Semaphore::const_new(3);
@@ -299,7 +299,7 @@ async fn run_isolated_agy_usage(
     })
 }
 
-fn create_private_temp_home() -> AppResult<tempfile::TempDir> {
+pub(crate) fn create_private_temp_home() -> AppResult<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("switchyard-agy-");
     #[cfg(unix)]
@@ -310,7 +310,7 @@ fn create_private_temp_home() -> AppResult<tempfile::TempDir> {
     builder.tempdir().map_err(Into::into)
 }
 
-fn get_or_create_installation_id(app_data_dir: &Path, email: &str) -> AppResult<String> {
+pub(crate) fn get_or_create_installation_id(app_data_dir: &Path, email: &str) -> AppResult<String> {
     let dir = app_data_dir.join("agy_installations");
     fs::create_dir_all(&dir)?;
     let key = sha256_hex(email.trim().to_ascii_lowercase().as_bytes());
@@ -328,7 +328,7 @@ fn get_or_create_installation_id(app_data_dir: &Path, email: &str) -> AppResult<
     Ok(id)
 }
 
-fn build_cli_token_payload(
+pub(crate) fn build_cli_token_payload(
     blob: &AntigravityCredentialBlob,
     use_unified: bool,
     force_token_refresh: bool,
@@ -395,7 +395,7 @@ fn build_cli_token_payload(
     Ok(serde_json::to_string(&Value::Object(root))?)
 }
 
-fn adopt_renewed_cli_token(token_file: &Path, blob: &mut AntigravityCredentialBlob) -> bool {
+pub(crate) fn adopt_renewed_cli_token(token_file: &Path, blob: &mut AntigravityCredentialBlob) -> bool {
     let Ok(raw) = fs::read_to_string(token_file) else {
         return false;
     };

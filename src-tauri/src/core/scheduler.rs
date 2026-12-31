@@ -10,14 +10,16 @@ use crate::adapters::codex::auth_store::{
 };
 use crate::adapters::codex::quota::fetch_codex_usage;
 use crate::commands::{
-    auto_refresh_stale_quotas, decorate_accounts_with_agy, ensure_fresh_codex_credential, AppState,
+    auto_refresh_stale_quotas, decorate_accounts_with_agy, ensure_fresh_codex_credential,
+    execute_antigravity_account_warmup, observe_antigravity_weekly_boundaries, AppState,
     AutoRefreshScope,
 };
 use crate::core::atomic_config::create_config_backup;
 use crate::core::warmup::{
-    compute_next_idle_retry, evaluate_codex_warmup, is_prev_reset_expired,
-    order_codex_accounts_for_warmup, send_codex_warmup_ping, WarmupChainTracker,
-    WarmupWindowRecord, FIVE_HOURS_SECS,
+    antigravity_window_state_key, compute_next_idle_retry, evaluate_antigravity_warmup,
+    evaluate_codex_warmup, is_prev_reset_expired, order_antigravity_accounts_for_warmup,
+    order_codex_accounts_for_warmup, parse_antigravity_window_token, send_codex_warmup_ping,
+    AntigravityWarmupChainTracker, WarmupChainTracker, WarmupWindowRecord, FIVE_HOURS_SECS,
 };
 use crate::models::PlatformKind;
 
@@ -67,7 +69,7 @@ async fn run_scheduled_tick(app: &AppHandle) {
         return;
     };
 
-    let (settings, codex_accounts, official_models, cache_path) = {
+    let (settings, codex_accounts, agy_accounts, official_models, cache_path) = {
         let Ok(guard) = state.core.lock() else {
             return;
         };
@@ -91,14 +93,25 @@ async fn run_scheduled_tick(app: &AppHandle) {
         let (decorated, _, _) = decorate_accounts_with_agy(all, cached_agy.as_deref());
         let codex = order_codex_accounts_for_warmup(
             decorated
-                .into_iter()
+                .iter()
                 .filter(|a| a.platform == PlatformKind::Codex && a.enabled && a.has_oauth_credential)
+                .cloned()
                 .collect(),
         );
-        (settings, codex, official_models, cache_path)
+        let agy = order_antigravity_accounts_for_warmup(
+            decorated
+                .into_iter()
+                .filter(|a| {
+                    a.platform == PlatformKind::AntigravityDesktop
+                        && a.enabled
+                        && a.has_oauth_credential
+                })
+                .collect(),
+        );
+        (settings, codex, agy, official_models, cache_path)
     };
 
-    if codex_accounts.is_empty() {
+    if codex_accounts.is_empty() && agy_accounts.is_empty() {
         return;
     }
 
@@ -112,7 +125,8 @@ async fn run_scheduled_tick(app: &AppHandle) {
         .unwrap_or(false);
 
     // 1. Sequential Codex scheduled warmup & independent relay warmup (at most 1 account per beat)
-    if (settings.codex_warmup_enabled || settings.codex_warmup_relay_enabled)
+    if !codex_accounts.is_empty()
+        && (settings.codex_warmup_enabled || settings.codex_warmup_relay_enabled)
         && !deferred_to_lan_leader
     {
         let now = Utc::now();
@@ -245,9 +259,60 @@ async fn run_scheduled_tick(app: &AppHandle) {
         }
     }
 
+    // 1b. Sequential Antigravity scheduled (5h/weekly/daily) & independent relay warmup (at most 1 per beat)
+    if !agy_accounts.is_empty() {
+        let now = Utc::now();
+        if let Ok(g) = state.core.lock() {
+            for acc in &agy_accounts {
+                observe_antigravity_weekly_boundaries(&g.db, acc, now);
+            }
+        }
+        if (settings.antigravity_warmup_enabled || settings.antigravity_warmup_relay_enabled)
+            && !deferred_to_lan_leader
+        {
+            let mut chain = AntigravityWarmupChainTracker::new();
+            for acc in &agy_accounts {
+                let chain_ctx = chain.context_and_advance(acc);
+                let decision = {
+                    let Ok(g) = state.core.lock() else {
+                        break;
+                    };
+                    evaluate_antigravity_warmup(acc, &settings, chain_ctx, now, |fam, is_wk| {
+                        let key = antigravity_window_state_key(fam, is_wk);
+                        g.db.get_warmup_window_state(&acc.id, &key).ok().flatten()
+                    })
+                };
+                if !decision.should_warmup {
+                    continue;
+                }
+                let targets: Vec<_> = decision
+                    .windows
+                    .iter()
+                    .filter_map(|tok| parse_antigravity_window_token(tok))
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                let _ = execute_antigravity_account_warmup(
+                    &state,
+                    acc,
+                    &targets,
+                    &decision.reason,
+                    decision.daily_key.as_deref(),
+                    "定时预热: ",
+                    now,
+                )
+                .await;
+                crate::refresh_tray_menu(app);
+                break;
+            }
+        }
+    }
+
     // 2. Optional auto-switch when active official account is exhausted
-    if settings.auto_switch_policy == "reload_appserver"
-        || settings.auto_switch_policy == "next_session"
+    if !codex_accounts.is_empty()
+        && (settings.auto_switch_policy == "reload_appserver"
+            || settings.auto_switch_policy == "next_session")
     {
         let codex_home = default_codex_home();
         if let CodexActiveMode::Official {

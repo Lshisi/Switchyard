@@ -11,7 +11,7 @@ src/
 ├── components/              # Shared / standalone views (TrayPopover, UsageView, PelicanView, modals)
 ├── features/
 │   ├── codex/               # Codex accounts, relay providers, model catalog, isolated instances
-│   ├── antigravity/         # Antigravity accounts, agy CLI install banner/settings
+│   ├── antigravity/         # Antigravity accounts, agy CLI install banner/settings, warmup tab
 │   ├── library/             # Resource Library: multi-agent MCP servers & Skills management
 │   ├── oauth/               # Dual-platform OAuth login modal
 │   └── settings/            # General, LAN sync, backups, external import, logs
@@ -23,13 +23,13 @@ src-tauri/src/
 ├── commands/                # Thin Tauri IPC command handlers grouped by domain
 ├── adapters/
 │   ├── codex/               # auth_store, oauth, quota, app_server reload, relay, 127.0.0.1 gateway, thread_migration, instances, pelican
-│   └── antigravity/         # credential switch, oauth, process relaunch, quota (`agy usage --json`), cli_install
+│   └── antigravity/         # credential switch, oauth, process relaunch, quota (`agy usage --json`), warmup (`agy acp`), cli_install
 ├── core/
 │   ├── db.rs                # SQLite schema, migrations, accounts/providers/models/backups/logs
 │   ├── vault.rs             # AES-256-GCM envelope vault (single 32-byte master key)
 │   ├── atomic_config.rs     # Same-dir temp + fsync + rename (+ 0600 on Unix) & backup snapshots
-│   ├── scheduler.rs         # Magpie-style staggered auto-refresh + 30s anti-rate-limit cooldown
-│   ├── warmup.rs            # Scheduled Codex 5h window warmup with balance/paid-credit guard
+│   ├── scheduler.rs         # Magpie-style staggered auto-refresh + 30s anti-rate-limit cooldown + Codex/Antigravity warmup
+│   ├── warmup.rs            # Scheduled 5h/weekly & multi-account relay warmup (Codex + Antigravity) with credit-exhaustion guard
 │   ├── usage.rs             # Zero-proxy incremental local log scanner with mtime cache
 │   ├── importer.rs          # Magpie (incl. library.json) & Cockpit Tools preview/commit migration
 │   ├── library/             # Resource Library (MCP sync/health-check, Skills store/importers, project bindings)
@@ -42,7 +42,7 @@ src-tauri/src/
 
 1. **Zero-Proxy Official Policy**:
    - Official Codex accounts switch `~/.codex/auth.json` (and official mode in `config.toml`) directly, reload `codex app-server`, and run quota/Pelican checks via native official pathways.
-   - Official Antigravity accounts switch native credentials, cleanly relaunch Antigravity Desktop, and query quotas via isolated `agy usage --json`.
+   - Official Antigravity accounts switch native credentials, cleanly relaunch Antigravity Desktop, query quotas via isolated `agy usage --json`, and execute optional 5h/weekly warmup via sandboxed official `agy acp` (no proxy, no tool/fs/terminal permissions).
    - The local `127.0.0.1` gateway (`adapters/codex/gateway.rs`) is used **exclusively** when the user activates multi-provider third-party relay mode (6-byte slug `swyard`, with legacy `switchyard_gateway` recognition).
    - **Zero-Byte-Shift Codex Thread Migration (`adapters/codex/thread_migration.rs`)**: Switching between Official (`openai`) and Relay (`swyard`) migrates Switchyard/official Codex threads in both `state_<N>.sqlite` (`threads.model_provider`) and rollout JSONL line 0 (`session_meta.payload.model_provider`) while leaving unrelated third-party provider threads (e.g. `magpie`) untouched. Because `history_mode = "paginated"` stores absolute byte offsets in `thread_history_1.sqlite`, `swyard` matches `"openai"`'s exact 6-byte length (and shrinking legacy `switchyard_*` slugs pads with ASCII spaces) so line 0 is rewritten in-place with 0-byte shift. Returning to Official also clears relay-prefixed `<prefix>/<model>` slugs in `config.toml` and migrated `threads.model`.
 2. **Encrypted LocalVault (`core/vault.rs`)**:
